@@ -1,0 +1,28 @@
+# .NET build artifacts
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+*.cache
+.vs/
+TestResults/
+*.trx
+*.coverage
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pfx
+*.snk
+*.key
+*.pem
+
+# Logs & temp
+*.log
+*.tmp
+
+# Internal planning & compliance docs (never commit)
+.local/
