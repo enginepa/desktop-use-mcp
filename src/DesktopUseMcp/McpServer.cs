@@ -124,7 +124,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "desktop-use", version = "1.1.0" },
+                    serverInfo = new { name = "desktop-use", version = "1.1.1" },
                 }) : null;
             }
 
