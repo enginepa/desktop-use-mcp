@@ -123,7 +123,7 @@ public class SnapshotEngineTests
         string[] lines = text.Split('\n');
 
         Assert.Equal(
-            "# snapshotId=snap_0001 hwnd=0x001A0B2C title=\"设置\" dpi=1.25 uia=3 ocr=0 truncated=false ocrStatus=off",
+            "# snapshotId=snap_0001 hwnd=0x001A0B2C title=\"设置\" dpi=1.25 uia=3 ocr=0 truncated=false ocrStatus=off tier=L1_UIA ocrTrigger=off",
             lines[0]);
         Assert.Equal("[1] Window \"设置\" (400, 300) [0,0,800,600]", lines[1]);
         Assert.Equal("[2] Button \"确认\" (840, 520) [800,500,80,40]", lines[2]);
@@ -278,7 +278,7 @@ public class SnapshotEngineTests
         var root = Node("Window", "Root", 0, 0, 800, 600);
         for (int i = 0; i < 7; i++)
         {
-            root.Children.Add(Node("Button", $"B{i}", i * 30, 0, 20, 20));
+            root.Children.Add(Node("Button", $"B{i}", i * 30, 120 + i * 30, 20, 20));
         }
 
         var ocr = new FakeOcrProvider

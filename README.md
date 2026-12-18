@@ -37,8 +37,9 @@
 
 ### 关键参数说明
 
-- **`get_screen_snapshot`**：`windowHandle`（十进制或 `0x` 十六进制，省略取当前前台窗口）、`windowTitle`、`maxElements`（默认 `300`，`1`–`2000`）、`maxDepth`（默认 `15`，`1`–`25`）、`timeoutMs`（默认 `2500`，`200`–`10000`）、`ocrMode`（`auto` / `force` / `off`，默认 `auto`）、`minUiaNodes`（默认 `8`）、`diffFromLast`（默认 `false`，输出 `ADDED`/`REMOVED`/`CHANGED` 增量差异）。
-- **`take_screenshot`**：旧参数完全兼容；新增 `region`（`{x, y, width, height}` 物理像素裁剪）、`windowHandle`（仅截取指定窗口区域）；`maxWidth` 默认 `1280`（等比缩放至宽度上限，`0` 保持原生像素）；`format` 为 `jpeg` / `png`（默认 `jpeg`）；`quality` 默认 `75`（`30`–`100`）。
+- **`get_screen_snapshot`**：`windowHandle`（十进制或 `0x` 十六进制，省略取当前前台窗口）、`windowTitle`、`maxElements`（默认 `300`，`1`–`2000`）、`maxDepth`（默认 `15`，`1`–`25`）、`timeoutMs`（默认 `2500`，`200`–`10000`）、`ocrMode`（`auto` / `force` / `off`，默认 `auto`；`auto` 下除 `minUiaNodes` 阈值外还支持主内容区 UIA 空洞检测 `void_fallback` 自动回退 OCR）、`minUiaNodes`（默认 `8`）、`region`（可选 `{x, y, width, height}` 区域裁剪 OCR，小区域自动 2x 放大预处理）、`diffFromLast`（默认 `false`，输出 `ADDED`/`REMOVED`/`CHANGED` 增量差异）。
+- **`take_screenshot`**：L3 区域优先视觉兜底，旧参数完全兼容；新增 `aroundElementId`（按当前快照短 ID + `padding` 自动裁剪 1:1 局部高清图）、`snapshotId`、`padding`（默认 `80`，`0`–`600`）、`region`（`{x, y, width, height}` 物理像素裁剪）、`windowHandle`（仅截取指定窗口区域）；未显式指定 `maxWidth` 时按模式智能默认（局部裁剪 `0` 保持 1:1 原生像素、窗口 `1280`、全屏概览 `960`）；`format` 为 `jpeg` / `png`（默认 `jpeg`）；`quality` 默认 `75`（`30`–`100`）。
+- **审计日志（可选）**：设置环境变量 `DESKTOP_USE_AUDIT_LOG=<path.jsonl>` 后，自动以无 BOM UTF-8 JSONL 记录每次工具调用的层级（`L1_UIA`/`L2_UIA_OCR`/`L2_5_ICON`/`L3_VISION`）、`ocrTrigger`、`captureMode`、耗时与错误码。
 - **`click_element` / `type_into_element`**：`elementId`（必填，如 `"1"` 或 `"O1"`）、`snapshotId`（可选，不匹配返回 `ERR_STALE_SNAPSHOT`）、`autoRefocus`（默认 `false`，前台窗口变化时尝试置前一次并复核）；`click_element` 另支持 `button` 与 `doubleClick`，`type_into_element` 另支持 `text`、`clearFirst`、`submit`。
 
 ## 环境要求与构建

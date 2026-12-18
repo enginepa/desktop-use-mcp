@@ -89,6 +89,8 @@ public sealed class SnapshotSession
     public required double DpiScale { get; init; }
     public required bool Truncated { get; init; }
     public required string OcrStatus { get; init; }
+    public string OcrTrigger { get; init; } = "skipped";
+    public string Tier { get; init; } = "L1_UIA";
     public required IReadOnlyList<SnapshotElement> OrderedElements { get; init; }
     public required Dictionary<string, SnapshotElement> Elements { get; init; }
 
@@ -211,45 +213,47 @@ public sealed class SnapshotEngine
         bool truncated = CollectUia(target.Hwnd, opts, startMs, uiaElements);
 
         string ocrStatus;
+        string ocrTrigger;
         var ocrElements = new List<SnapshotElement>();
+        int uiaTextNodes = uiaElements.Count(e => !string.IsNullOrWhiteSpace(e.Name) || !string.IsNullOrWhiteSpace(e.Value));
+        bool hasExplicitRegion = opts.OcrRegion is Rectangle reqRegion && !reqRegion.IsEmpty;
 
         if (opts.OcrMode == "off")
         {
             ocrStatus = OcrProvider.StatusOff;
+            ocrTrigger = "off";
         }
-        else if (opts.OcrMode == "auto" && uiaElements.Count(e => !string.IsNullOrWhiteSpace(e.Name) || !string.IsNullOrWhiteSpace(e.Value)) >= opts.MinUiaNodes)
+        else if (opts.OcrMode == "force")
         {
-            ocrStatus = OcrProvider.StatusSkipped;
+            ocrTrigger = hasExplicitRegion ? "region" : "forced";
+            ocrStatus = RunOcrAndMerge(hasExplicitRegion ? opts.OcrRegion!.Value : target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+        }
+        else if (hasExplicitRegion)
+        {
+            ocrTrigger = "region";
+            ocrStatus = RunOcrAndMerge(opts.OcrRegion!.Value, target.Hwnd, uiaElements, ocrElements);
+        }
+        else if (uiaTextNodes < opts.MinUiaNodes)
+        {
+            ocrTrigger = "low_uia";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
+        }
+        else if (DetectInteriorUiaVoid(target.ClientBounds, uiaElements))
+        {
+            ocrTrigger = "void_fallback";
+            ocrStatus = RunOcrAndMerge(target.ClientBounds, target.Hwnd, uiaElements, ocrElements);
         }
         else
         {
-            Rectangle ocrBounds = opts.OcrRegion is Rectangle requested && !requested.IsEmpty
-                ? requested
-                : target.ClientBounds;
-
-            OcrRecognitionResult ocrResult;
-            try
-            {
-                ocrResult = _ocrProvider.Recognize(ocrBounds);
-            }
-            catch (Win32Exception ex)
-            {
-                throw new SnapshotException(
-                    SnapshotErrorCodes.DesktopUnavailable,
-                    $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集目标窗口画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
-                    target.Hwnd);
-            }
-
-            ocrStatus = ocrResult.Status;
-            if (ocrStatus == OcrProvider.StatusOk && ocrResult.Items.Count > 0)
-            {
-                IReadOnlyList<OcrTextItem> filtered = OcrProvider.FilterAgainstUia(ocrResult.Items, uiaElements);
-                for (int i = 0; i < filtered.Count; i++)
-                {
-                    ocrElements.Add(SnapshotElement.CreateOcr($"O{i + 1}", filtered[i]));
-                }
-            }
+            ocrStatus = OcrProvider.StatusSkipped;
+            ocrTrigger = "skipped";
         }
+
+        string tier = ocrElements.Count > 0
+            ? (uiaElements.Count > 0 ? "L2_UIA_OCR" : "L2_OCR")
+            : (ocrTrigger is "forced" or "region" or "low_uia" or "void_fallback" && ocrStatus == OcrProvider.StatusOk
+                ? "L2_UIA_OCR"
+                : "L1_UIA");
 
         var ordered = new List<SnapshotElement>(uiaElements.Count + ocrElements.Count);
         ordered.AddRange(uiaElements);
@@ -273,6 +277,8 @@ public sealed class SnapshotEngine
             DpiScale = target.DpiScale,
             Truncated = truncated,
             OcrStatus = ocrStatus,
+            OcrTrigger = ocrTrigger,
+            Tier = tier,
             OrderedElements = ordered,
             Elements = lookup,
         };
@@ -452,12 +458,83 @@ public sealed class SnapshotEngine
         return truncated;
     }
 
+    private string RunOcrAndMerge(
+        Rectangle ocrBounds,
+        long hwnd,
+        List<SnapshotElement> uiaElements,
+        List<SnapshotElement> ocrElements)
+    {
+        OcrRecognitionResult ocrResult;
+        try
+        {
+            ocrResult = _ocrProvider.Recognize(ocrBounds);
+        }
+        catch (Win32Exception ex)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集目标窗口画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
+                hwnd);
+        }
+
+        if (ocrResult.Status == OcrProvider.StatusOk && ocrResult.Items.Count > 0)
+        {
+            IReadOnlyList<OcrTextItem> filtered = OcrProvider.FilterAgainstUia(ocrResult.Items, uiaElements);
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                ocrElements.Add(SnapshotElement.CreateOcr($"O{i + 1}", filtered[i]));
+            }
+        }
+
+        return ocrResult.Status;
+    }
+
+    /// <summary>
+    /// Detects windows (e.g. Electron, Chromium, Qt, GameViewer / remote-desktop streams) whose
+    /// outer titlebar/chrome provides >= MinUiaNodes UIA items while the main interior content area
+    /// has almost no meaningful text-bearing UIA controls.
+    /// </summary>
+    internal static bool DetectInteriorUiaVoid(Rectangle clientBounds, IReadOnlyList<SnapshotElement> uiaElements)
+    {
+        if (clientBounds.Width < 300 || clientBounds.Height < 200)
+        {
+            return false;
+        }
+
+        int chromeInset = Math.Min(80, clientBounds.Height / 5);
+        int interiorTop = clientBounds.Top + chromeInset;
+        long clientArea = (long)clientBounds.Width * clientBounds.Height;
+        long rootAreaThreshold = (long)(clientArea * 0.85);
+
+        int interiorTextNodes = 0;
+        foreach (SnapshotElement el in uiaElements)
+        {
+            if (el.IsOcr) continue;
+            if (string.IsNullOrWhiteSpace(el.Name) && string.IsNullOrWhiteSpace(el.Value)) continue;
+
+            long elArea = (long)el.Width * el.Height;
+            if (elArea >= rootAreaThreshold) continue;
+
+            if (el.CenterX >= clientBounds.Left && el.CenterX <= clientBounds.Right &&
+                el.CenterY >= interiorTop && el.CenterY <= clientBounds.Bottom)
+            {
+                interiorTextNodes++;
+                if (interiorTextNodes >= 3)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     internal static string FormatHeader(SnapshotSession session, string? modeSuffix = null)
     {
         string hwndHex = (session.Hwnd & 0xFFFFFFFFL).ToString("X8", CultureInfo.InvariantCulture);
         string dpiText = session.DpiScale.ToString("0.##", CultureInfo.InvariantCulture);
         string truncatedText = session.Truncated ? "true" : "false";
-        return $"# snapshotId={session.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(session.WindowTitle)}\" dpi={dpiText} uia={session.UiaCount} ocr={session.OcrCount} truncated={truncatedText} ocrStatus={session.OcrStatus}{modeSuffix}";
+        return $"# snapshotId={session.SnapshotId} hwnd=0x{hwndHex} title=\"{Escape(session.WindowTitle)}\" dpi={dpiText} uia={session.UiaCount} ocr={session.OcrCount} truncated={truncatedText} ocrStatus={session.OcrStatus} tier={session.Tier} ocrTrigger={session.OcrTrigger}{modeSuffix}";
     }
 
     internal static string FormatElementLine(SnapshotElement element)

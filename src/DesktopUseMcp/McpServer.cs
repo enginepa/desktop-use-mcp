@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
 
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.Text.Encodings.Web;
@@ -51,6 +52,7 @@ public sealed class McpServer
     };
 
     private readonly SnapshotEngine _snapshotEngine;
+    private readonly AuditLogger _auditLogger;
     private readonly Func<long> _getForegroundWindow;
     private readonly Action<int, int, string, int> _clickMouse;
     private readonly Action<string, int> _typeText;
@@ -78,9 +80,11 @@ public sealed class McpServer
         Func<long, WindowTools.WindowElevationInfo>? elevationProbe = null,
         Func<bool?>? currentElevationProbe = null,
         Func<int, int, int, IconMatcher.GrayImage>? capturePatch = null,
-        Action<string, string, int, int>? typeTextWithMode = null)
+        Action<string, string, int, int>? typeTextWithMode = null,
+        AuditLogger? auditLogger = null)
     {
         _snapshotEngine = snapshotEngine ?? throw new ArgumentNullException(nameof(snapshotEngine));
+        _auditLogger = auditLogger ?? new AuditLogger();
         _getForegroundWindow = getForegroundWindow ?? WindowTools.GetForegroundWindowHandle;
         _clickMouse = clickMouse ?? ((x, y, button, clicks) => NativeInput.ClickMouse(x, y, button, clicks));
         _typeText = typeText ?? ((text, delayMs) => NativeInput.TypeUnicodeText(text, delayMs));
@@ -124,7 +128,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "desktop-use", version = "1.1.1" },
+                    serverInfo = new { name = "desktop-use", version = "1.2.0" },
                 }) : null;
             }
 
@@ -201,6 +205,8 @@ public sealed class McpServer
     {
         string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
         JsonObject args = paramsObj?["arguments"] as JsonObject ?? new JsonObject();
+        var sw = Stopwatch.StartNew();
+        string? captureMode = null;
 
         try
         {
@@ -210,7 +216,7 @@ public sealed class McpServer
             {
                 "get_screen_info" => TextResult(ScreenCapture.GetScreenInfo()),
                 "get_screen_snapshot" => HandleScreenSnapshot(args),
-                "take_screenshot" => HandleScreenshot(args),
+                "take_screenshot" => HandleScreenshot(args, out captureMode),
                 "find_icon" => HandleFindIcon(args),
                 "mouse_move" => HandleMouseMove(args),
                 "mouse_click" => HandleMouseClick(args),
@@ -236,14 +242,20 @@ public sealed class McpServer
                 _ => throw new ArgumentException($"未知工具: {name}"),
             };
 
+            sw.Stop();
+            WriteAudit(name, sw.ElapsedMilliseconds, ok: true, errorCode: null, captureMode: captureMode);
             return Ok(idNode, resultPayload);
         }
         catch (SnapshotException ex)
         {
+            sw.Stop();
+            WriteAudit(name, sw.ElapsedMilliseconds, ok: false, errorCode: ex.Code, captureMode: captureMode);
             return Ok(idNode, ErrorResult(ex));
         }
         catch (Exception ex)
         {
+            sw.Stop();
+            WriteAudit(name, sw.ElapsedMilliseconds, ok: false, errorCode: ex.GetType().Name, captureMode: captureMode);
             return Ok(idNode, new
             {
                 isError = true,
@@ -253,6 +265,32 @@ public sealed class McpServer
                 }
             });
         }
+    }
+
+    private void WriteAudit(string tool, long elapsedMs, bool ok, string? errorCode, string? captureMode)
+    {
+        SnapshotSession? snap = tool == "get_screen_snapshot" ? _snapshotEngine.LastSession : null;
+        string? tier = tool switch
+        {
+            "get_screen_snapshot" => snap?.Tier,
+            "get_ui_elements" => "L1_UIA",
+            "find_icon" => "L2_5_ICON",
+            "take_screenshot" => "L3_VISION",
+            _ => null,
+        };
+
+        _auditLogger.Write(new AuditEntry(
+            Ts: DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+            Tool: tool,
+            Tier: tier,
+            OcrStatus: snap?.OcrStatus,
+            OcrTrigger: snap?.OcrTrigger,
+            CaptureMode: captureMode,
+            Uia: snap?.UiaCount,
+            Ocr: snap?.OcrCount,
+            ElapsedMs: elapsedMs,
+            Ok: ok,
+            ErrorCode: errorCode));
     }
 
     private static void ValidateToolArguments(string name, JsonObject args)
@@ -333,20 +371,58 @@ public sealed class McpServer
         return RawTextResult(text);
     }
 
-    private static object HandleScreenshot(JsonObject args)
+    private object HandleScreenshot(JsonObject args, out string captureMode)
     {
         ScreenCapture.CaptureRegion? region = ParseRegion(args);
-
         long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
+        string? aroundElementId = GetString(args, "aroundElementId");
+        string? snapshotId = GetString(args, "snapshotId");
+        int padding = Math.Clamp(GetInt(args, "padding", 80), 0, 600);
+
+        int? x = GetIntNullable(args, "x");
+        int? y = GetIntNullable(args, "y");
+        int? width = GetIntNullable(args, "width");
+        int? height = GetIntNullable(args, "height");
+
+        if (!string.IsNullOrWhiteSpace(aroundElementId))
+        {
+            SnapshotElement el = _snapshotEngine.ResolveElement(aroundElementId, snapshotId);
+            region = new ScreenCapture.CaptureRegion(
+                el.X - padding,
+                el.Y - padding,
+                Math.Max(1, el.Width + padding * 2),
+                Math.Max(1, el.Height + padding * 2));
+            captureMode = "around_element";
+        }
+        else if (region is not null || (x.HasValue && y.HasValue && width.HasValue && height.HasValue))
+        {
+            captureMode = "region";
+        }
+        else if (windowHandle.HasValue && windowHandle.Value != 0)
+        {
+            captureMode = "window";
+        }
+        else
+        {
+            captureMode = "fullscreen_overview";
+        }
+
+        int? explicitMaxWidth = GetIntNullable(args, "maxWidth");
+        int effectiveMaxWidth = explicitMaxWidth ?? captureMode switch
+        {
+            "around_element" or "region" => 0,
+            "window" => 1280,
+            _ => 960,
+        };
 
         var cap = ScreenCapture.Capture(
             displayIndex: GetIntNullable(args, "displayIndex"),
             allMonitors: GetBool(args, "allMonitors", false),
-            x: GetIntNullable(args, "x"),
-            y: GetIntNullable(args, "y"),
-            width: GetIntNullable(args, "width"),
-            height: GetIntNullable(args, "height"),
-            maxWidth: GetInt(args, "maxWidth", 1280),
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            maxWidth: effectiveMaxWidth,
             format: GetString(args, "format") ?? "jpeg",
             quality: GetInt(args, "quality", 75),
             includeCursor: GetBool(args, "includeCursor", true),
@@ -356,6 +432,7 @@ public sealed class McpServer
 
         var meta = new
         {
+            captureMode,
             originX = cap.OriginX,
             originY = cap.OriginY,
             physicalWidth = cap.PhysicalWidth,
@@ -367,7 +444,7 @@ public sealed class McpServer
             cursorX = cap.CursorX,
             cursorY = cap.CursorY,
             savedPath = cap.SavedPath,
-            note = "所有鼠标操作均使用物理屏幕像素坐标；当 maxWidth=0 时图像尺寸与物理像素 1:1 对应。",
+            note = "L3 视觉兜底优先使用 region / aroundElementId 局部 1:1 裁剪；全屏模式默认缩至 960px 仅作粗定位，所有鼠标坐标均使用物理像素。",
         };
 
         return new
@@ -979,12 +1056,15 @@ public sealed class McpServer
         new
         {
             name = "take_screenshot",
-            description = "按需局部视觉兜底：截取 Windows 桌面、指定显示器、指定窗口或指定区域并返回图像与坐标元信息。默认等比缩放至最大宽度 1280 的 JPEG（质量 75）。",
+            description = "L3 区域优先视觉兜底（仅在 UIA/OCR/find_icon 均无法定位时使用）：优先通过 aroundElementId 或 region 截取局部 1:1 高清区域；无区域参数时默认缩放至 960px 仅作粗定位。",
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
+                    aroundElementId = new { type = "string", description = "可选：以当前快照中的元素短 ID（如 \"1\" 或 \"O1\"）为中心按 padding 裁剪局部高清截图。" },
+                    snapshotId = new { type = "string", description = "可选：搭配 aroundElementId 校验快照版本，过期返回 ERR_STALE_SNAPSHOT。" },
+                    padding = new { type = "integer", @default = 80, description = "搭配 aroundElementId 的四周扩展物理像素 0-600（默认 80）。" },
                     displayIndex = new { type = "integer", description = "可选显示器索引（默认主屏）。" },
                     allMonitors = new { type = "boolean", description = "为 true 时截取整个多屏虚拟桌面。" },
                     x = new { type = "integer", description = "可选区域截屏左上角 X（物理像素，旧版兼容参数）。" },
@@ -994,7 +1074,7 @@ public sealed class McpServer
                     region = new
                     {
                         type = "object",
-                        description = "可选物理像素裁剪区域 {x, y, width, height}。",
+                        description = "可选物理像素裁剪区域 {x, y, width, height}（推荐优先使用，默认 1:1 原始清晰度）。",
                         properties = new
                         {
                             x = new { type = "integer" },
@@ -1005,7 +1085,7 @@ public sealed class McpServer
                         required = new[] { "x", "y", "width", "height" }
                     },
                     windowHandle = new { type = new[] { "integer", "string" }, description = "可选：仅截取指定窗口区域的 HWND（十进制或 0x 十六进制）。" },
-                    maxWidth = new { type = "integer", @default = 1280, description = "图像最大宽度（默认 1280 等比缩放；传 0 保持原始像素）。" },
+                    maxWidth = new { type = "integer", @default = 1280, description = "图像最大宽度（未传时智能默认：局部裁剪 0=原生 1:1、窗口 1280、全屏 960）。" },
                     format = new { type = "string", @enum = new[] { "jpeg", "png" }, @default = "jpeg", description = "图像格式（默认 jpeg）。" },
                     quality = new { type = "integer", @default = 75, description = "JPEG 质量 30-100（默认 75，仅 jpeg 生效）。" },
                     includeCursor = new { type = "boolean", description = "是否在截图中标记当前鼠标指针位置（默认 true）。" },

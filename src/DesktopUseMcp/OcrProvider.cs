@@ -62,7 +62,18 @@ public sealed class OcrProvider : IOcrProvider
         try
         {
             using Bitmap bitmap = CaptureRegion(screenBounds);
-            IReadOnlyList<OcrTextItem> items = RecognizeBitmap(engine, bitmap, screenBounds.X, screenBounds.Y);
+            double upscale = ComputeUpscaleFactor(bitmap.Width, bitmap.Height);
+            IReadOnlyList<OcrTextItem> items;
+            if (upscale > 1.0)
+            {
+                using Bitmap scaled = UpscaleBitmap(bitmap, upscale);
+                items = RecognizeBitmap(engine, scaled, screenBounds.X, screenBounds.Y, upscale);
+            }
+            else
+            {
+                items = RecognizeBitmap(engine, bitmap, screenBounds.X, screenBounds.Y, 1.0);
+            }
+
             return new OcrRecognitionResult(StatusOk, items);
         }
         catch (Win32Exception)
@@ -73,6 +84,40 @@ public sealed class OcrProvider : IOcrProvider
         catch
         {
             return new OcrRecognitionResult(StatusFailed, Array.Empty<OcrTextItem>());
+        }
+    }
+
+    internal static double ComputeUpscaleFactor(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return 1.0;
+        // Upscale cropped regions / small panels (<= 1280x720) by 2x to boost WinRT OCR accuracy on small fonts,
+        // while staying safely below WinRT OcrEngine.MaxImageDimension.
+        if (width <= 1280 && height <= 720 && Math.Max(width, height) * 2 <= 2800)
+        {
+            return 2.0;
+        }
+
+        return 1.0;
+    }
+
+    private static Bitmap UpscaleBitmap(Bitmap source, double scale)
+    {
+        int targetW = Math.Max(1, (int)Math.Round(source.Width * scale));
+        int targetH = Math.Max(1, (int)Math.Round(source.Height * scale));
+        var scaled = new Bitmap(targetW, targetH, PixelFormat.Format32bppArgb);
+        try
+        {
+            using Graphics g = Graphics.FromImage(scaled);
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.DrawImage(source, 0, 0, targetW, targetH);
+            return scaled;
+        }
+        catch
+        {
+            scaled.Dispose();
+            throw;
         }
     }
 
@@ -92,8 +137,9 @@ public sealed class OcrProvider : IOcrProvider
         }
     }
 
-    internal static IReadOnlyList<OcrTextItem> RecognizeBitmap(OcrEngine engine, Bitmap bitmap, int originX, int originY)
+    internal static IReadOnlyList<OcrTextItem> RecognizeBitmap(OcrEngine engine, Bitmap bitmap, int originX, int originY, double scale = 1.0)
     {
+        double invScale = scale > 0 ? 1.0 / scale : 1.0;
         using SoftwareBitmap softwareBitmap = ToSoftwareBitmap(bitmap);
         OcrResult result = engine.RecognizeAsync(softwareBitmap).AsTask().GetAwaiter().GetResult();
 
@@ -107,11 +153,11 @@ public sealed class OcrProvider : IOcrProvider
                 if (text.Length == 0) continue;
 
                 Windows.Foundation.Rect rect = word.BoundingRect;
-                int x = originX + (int)Math.Round(rect.X);
-                int y = originY + (int)Math.Round(rect.Y);
-                int w = (int)Math.Round(rect.Width);
-                int h = (int)Math.Round(rect.Height);
-                if (w <= 0 || h <= 0) continue;
+                int x = originX + (int)Math.Round(rect.X * invScale);
+                int y = originY + (int)Math.Round(rect.Y * invScale);
+                int w = Math.Max(1, (int)Math.Round(rect.Width * invScale));
+                int h = Math.Max(1, (int)Math.Round(rect.Height * invScale));
+                if (rect.Width <= 0 || rect.Height <= 0) continue;
 
                 rawWords.Add(new OcrTextItem(text, x, y, w, h));
             }
