@@ -148,13 +148,66 @@ public class V12FallbackTests
     }
 
     [Theory]
-    [InlineData(600, 120, 2.0)]
+    [InlineData(600, 120, 3.0)]
+    [InlineData(800, 400, 2.0)]
     [InlineData(1280, 720, 2.0)]
     [InlineData(2560, 1440, 1.0)]
     [InlineData(1920, 1080, 1.0)]
     public void OcrProvider_ComputeUpscaleFactor_ScalesSmallRegionsOnly(int w, int h, double expected)
     {
         Assert.Equal(expected, OcrProvider.ComputeUpscaleFactor(w, h));
+    }
+
+    [Fact]
+    public void OcrProvider_DarkBitmapLuminanceAndInvert_FlipsDarkToLight()
+    {
+        using var dark = new Bitmap(64, 32);
+        using (var g = Graphics.FromImage(dark))
+        {
+            g.Clear(Color.FromArgb(20, 24, 30));
+        }
+
+        double darkLum = OcrProvider.ComputeAverageLuminance(dark);
+        Assert.True(darkLum < 40.0);
+
+        using Bitmap inverted = OcrProvider.InvertBitmap(dark);
+        double lightLum = OcrProvider.ComputeAverageLuminance(inverted);
+        Assert.True(lightLum > 215.0);
+    }
+
+    [Fact]
+    public void OcrProvider_MergeDualLanguageItems_PrefersEnglishForAsciiWhileKeepingCjk()
+    {
+        var primary = new[]
+        {
+            new OcrTextItem("鹰角启动器", 10, 10, 120, 24),
+            new OcrTextItem("192 168 100 1", 10, 50, 140, 20),
+        };
+        var english = new[]
+        {
+            new OcrTextItem("junk", 10, 10, 110, 24),
+            new OcrTextItem("192.168.100.1", 10, 50, 140, 20),
+            new OcrTextItem("ERR_EMPTY_RESPONSE", 10, 80, 180, 20),
+        };
+
+        IReadOnlyList<OcrTextItem> merged = OcrProvider.MergeDualLanguageItems(primary, english);
+
+        Assert.Contains(merged, i => i.Text == "鹰角启动器");
+        Assert.Contains(merged, i => i.Text == "192.168.100.1");
+        Assert.Contains(merged, i => i.Text == "ERR_EMPTY_RESPONSE");
+        Assert.DoesNotContain(merged, i => i.Text == "192 168 100 1");
+        Assert.DoesNotContain(merged, i => i.Text == "junk");
+    }
+
+    [Fact]
+    public void ScreenCapture_ClampToBounds_ClampsEdgePaddingInsideVirtualScreen()
+    {
+        var vs = new Rectangle(0, 0, 2560, 1440);
+        Rectangle topLeft = ScreenCapture.ClampToBounds(new Rectangle(-80, -80, 200, 190), vs);
+        Assert.Equal(new Rectangle(0, 0, 120, 110), topLeft);
+
+        Rectangle bottomRight = ScreenCapture.ClampToBounds(new Rectangle(2480, 1380, 200, 160), vs);
+        Assert.Equal(new Rectangle(2480, 1380, 80, 60), bottomRight);
     }
 
     [Fact]

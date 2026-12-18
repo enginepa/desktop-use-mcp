@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
+using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 using Windows.Security.Cryptography;
@@ -61,20 +62,41 @@ public sealed class OcrProvider : IOcrProvider
 
         try
         {
-            using Bitmap bitmap = CaptureRegion(screenBounds);
-            double upscale = ComputeUpscaleFactor(bitmap.Width, bitmap.Height);
-            IReadOnlyList<OcrTextItem> items;
-            if (upscale > 1.0)
+            using Bitmap rawBitmap = CaptureRegion(screenBounds);
+            double avgLuminance = ComputeAverageLuminance(rawBitmap);
+            Bitmap? invertedBitmap = avgLuminance < 105.0 ? InvertBitmap(rawBitmap) : null;
+            try
             {
-                using Bitmap scaled = UpscaleBitmap(bitmap, upscale);
-                items = RecognizeBitmap(engine, scaled, screenBounds.X, screenBounds.Y, upscale);
-            }
-            else
-            {
-                items = RecognizeBitmap(engine, bitmap, screenBounds.X, screenBounds.Y, 1.0);
-            }
+                Bitmap working = invertedBitmap ?? rawBitmap;
+                double upscale = ComputeUpscaleFactor(working.Width, working.Height);
+                Bitmap? scaledBitmap = upscale > 1.0 ? UpscaleBitmap(working, upscale) : null;
+                try
+                {
+                    Bitmap ocrTarget = scaledBitmap ?? working;
+                    using SoftwareBitmap softwareBitmap = ToSoftwareBitmap(ocrTarget);
+                    IReadOnlyList<OcrTextItem> primaryItems = RecognizeSoftwareBitmap(engine, softwareBitmap, screenBounds.X, screenBounds.Y, upscale);
 
-            return new OcrRecognitionResult(StatusOk, items);
+                    if (upscale > 1.0)
+                    {
+                        OcrEngine? enEngine = TryCreateEnglishComplementEngine(engine);
+                        if (enEngine is not null)
+                        {
+                            IReadOnlyList<OcrTextItem> enItems = RecognizeSoftwareBitmap(enEngine, softwareBitmap, screenBounds.X, screenBounds.Y, upscale);
+                            primaryItems = MergeDualLanguageItems(primaryItems, enItems);
+                        }
+                    }
+
+                    return new OcrRecognitionResult(StatusOk, primaryItems);
+                }
+                finally
+                {
+                    scaledBitmap?.Dispose();
+                }
+            }
+            finally
+            {
+                invertedBitmap?.Dispose();
+            }
         }
         catch (Win32Exception)
         {
@@ -90,14 +112,229 @@ public sealed class OcrProvider : IOcrProvider
     internal static double ComputeUpscaleFactor(int width, int height)
     {
         if (width <= 0 || height <= 0) return 1.0;
-        // Upscale cropped regions / small panels (<= 1280x720) by 2x to boost WinRT OCR accuracy on small fonts,
-        // while staying safely below WinRT OcrEngine.MaxImageDimension.
+        // 3x upscale on compact crops (e.g. terminal/status strips) and 2x on medium panels (<= 1280x720)
+        // to sharpen small monospace glyphs while staying safely below WinRT OcrEngine.MaxImageDimension.
+        if (width <= 640 && height <= 320 && Math.Max(width, height) * 3 <= 2400)
+        {
+            return 3.0;
+        }
+
         if (width <= 1280 && height <= 720 && Math.Max(width, height) * 2 <= 2800)
         {
             return 2.0;
         }
 
         return 1.0;
+    }
+
+    internal static double ComputeAverageLuminance(Bitmap bitmap)
+    {
+        if (bitmap.Width <= 0 || bitmap.Height <= 0) return 255.0;
+
+        Rectangle rect = new(0, 0, bitmap.Width, bitmap.Height);
+        BitmapData data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = Math.Abs(data.Stride);
+            byte[] pixels = new byte[stride * bitmap.Height];
+            Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+
+            int stepX = Math.Max(1, bitmap.Width / 64);
+            int stepY = Math.Max(1, bitmap.Height / 64);
+            double sum = 0;
+            long count = 0;
+
+            for (int y = 0; y < bitmap.Height; y += stepY)
+            {
+                int rowOffset = y * stride;
+                for (int x = 0; x < bitmap.Width; x += stepX)
+                {
+                    int idx = rowOffset + x * 4;
+                    byte b = pixels[idx];
+                    byte g = pixels[idx + 1];
+                    byte r = pixels[idx + 2];
+                    sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                    count++;
+                }
+            }
+
+            return count > 0 ? sum / count : 255.0;
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+
+    internal static Bitmap InvertBitmap(Bitmap source)
+    {
+        var inverted = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb);
+        Rectangle rect = new(0, 0, source.Width, source.Height);
+        BitmapData srcData = source.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        BitmapData dstData = inverted.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = Math.Abs(srcData.Stride);
+            byte[] pixels = new byte[stride * source.Height];
+            Marshal.Copy(srcData.Scan0, pixels, 0, pixels.Length);
+
+            for (int y = 0; y < source.Height; y++)
+            {
+                int rowOffset = y * stride;
+                for (int x = 0; x < source.Width; x++)
+                {
+                    int idx = rowOffset + x * 4;
+                    pixels[idx] = (byte)(255 - pixels[idx]);         // B
+                    pixels[idx + 1] = (byte)(255 - pixels[idx + 1]); // G
+                    pixels[idx + 2] = (byte)(255 - pixels[idx + 2]); // R
+                    pixels[idx + 3] = 255;                           // A
+                }
+            }
+
+            Marshal.Copy(pixels, 0, dstData.Scan0, pixels.Length);
+            return inverted;
+        }
+        catch
+        {
+            inverted.Dispose();
+            throw;
+        }
+        finally
+        {
+            source.UnlockBits(srcData);
+            inverted.UnlockBits(dstData);
+        }
+    }
+
+    private static OcrEngine? TryCreateEnglishComplementEngine(OcrEngine primary)
+    {
+        try
+        {
+            string primaryTag = primary.RecognizerLanguage?.LanguageTag ?? string.Empty;
+            if (primaryTag.StartsWith("en", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var enLang = new Language("en-US");
+            if (!OcrEngine.IsLanguageSupported(enLang))
+            {
+                return null;
+            }
+
+            return OcrEngine.TryCreateFromLanguage(enLang);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static IReadOnlyList<OcrTextItem> MergeDualLanguageItems(
+        IReadOnlyList<OcrTextItem> primaryItems,
+        IReadOnlyList<OcrTextItem> englishItems)
+    {
+        if (englishItems.Count == 0) return primaryItems;
+        if (primaryItems.Count == 0) return englishItems;
+
+        var result = new List<OcrTextItem>(primaryItems);
+        var replacedPrimaryIndices = new HashSet<int>();
+        var additions = new List<OcrTextItem>();
+
+        foreach (OcrTextItem en in englishItems)
+        {
+            if (!IsAsciiDominant(en.Text)) continue;
+
+            var overlappingIndices = new List<int>();
+            bool overlapsCjkPrimary = false;
+            for (int i = 0; i < result.Count; i++)
+            {
+                OcrTextItem pri = result[i];
+                if (!ItemsOverlap(pri, en)) continue;
+
+                if (ContainsCjk(pri.Text))
+                {
+                    overlapsCjkPrimary = true;
+                    break;
+                }
+
+                overlappingIndices.Add(i);
+            }
+
+            if (overlapsCjkPrimary) continue;
+
+            if (overlappingIndices.Count > 0)
+            {
+                foreach (int idx in overlappingIndices)
+                {
+                    replacedPrimaryIndices.Add(idx);
+                }
+
+                additions.Add(en);
+            }
+            else
+            {
+                additions.Add(en);
+            }
+        }
+
+        if (replacedPrimaryIndices.Count == 0 && additions.Count == 0)
+        {
+            return primaryItems;
+        }
+
+        var merged = new List<OcrTextItem>(result.Count - replacedPrimaryIndices.Count + additions.Count);
+        for (int i = 0; i < result.Count; i++)
+        {
+            if (!replacedPrimaryIndices.Contains(i))
+            {
+                merged.Add(result[i]);
+            }
+        }
+
+        merged.AddRange(additions);
+        return merged
+            .OrderBy(i => i.CenterY)
+            .ThenBy(i => i.CenterX)
+            .ToList();
+    }
+
+    private static bool ContainsCjk(string text)
+    {
+        foreach (char ch in text)
+        {
+            if (IsCjkOrFullWidth(ch)) return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsAsciiDominant(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        int total = 0;
+        int asciiTech = 0;
+        foreach (char ch in text)
+        {
+            if (char.IsWhiteSpace(ch)) continue;
+            total++;
+            if (ch >= 0x21 && ch <= 0x7E) asciiTech++;
+        }
+
+        return total >= 2 && asciiTech * 10 >= total * 8;
+    }
+
+    private static bool ItemsOverlap(OcrTextItem a, OcrTextItem b)
+    {
+        int interLeft = Math.Max(a.X, b.X);
+        int interTop = Math.Max(a.Y, b.Y);
+        int interRight = Math.Min(a.X + a.Width, b.X + b.Width);
+        int interBottom = Math.Min(a.Y + a.Height, b.Y + b.Height);
+        if (interRight <= interLeft || interBottom <= interTop) return false;
+
+        long interArea = (long)(interRight - interLeft) * (interBottom - interTop);
+        long minArea = Math.Min((long)Math.Max(1, a.Width) * Math.Max(1, a.Height), (long)Math.Max(1, b.Width) * Math.Max(1, b.Height));
+        return interArea * 10 >= minArea * 3;
     }
 
     private static Bitmap UpscaleBitmap(Bitmap source, double scale)
@@ -139,8 +376,13 @@ public sealed class OcrProvider : IOcrProvider
 
     internal static IReadOnlyList<OcrTextItem> RecognizeBitmap(OcrEngine engine, Bitmap bitmap, int originX, int originY, double scale = 1.0)
     {
-        double invScale = scale > 0 ? 1.0 / scale : 1.0;
         using SoftwareBitmap softwareBitmap = ToSoftwareBitmap(bitmap);
+        return RecognizeSoftwareBitmap(engine, softwareBitmap, originX, originY, scale);
+    }
+
+    private static IReadOnlyList<OcrTextItem> RecognizeSoftwareBitmap(OcrEngine engine, SoftwareBitmap softwareBitmap, int originX, int originY, double scale = 1.0)
+    {
+        double invScale = scale > 0 ? 1.0 / scale : 1.0;
         OcrResult result = engine.RecognizeAsync(softwareBitmap).AsTask().GetAwaiter().GetResult();
 
         var items = new List<OcrTextItem>();
@@ -230,8 +472,14 @@ public sealed class OcrProvider : IOcrProvider
     private static bool NeedsSpaceBetween(char left, char right)
     {
         if (IsCjkOrFullWidth(left) || IsCjkOrFullWidth(right)) return false;
-        if (char.IsPunctuation(left) || char.IsPunctuation(right)) return false;
+        if (IsTightConnector(left) || IsTightConnector(right)) return false;
         return true;
+    }
+
+    private static bool IsTightConnector(char ch)
+    {
+        return char.IsPunctuation(ch)
+            || ch is '=' or '+' or '~' or '|' or '<' or '>' or '$' or '^' or '`';
     }
 
     private static bool IsCjkOrFullWidth(char ch)

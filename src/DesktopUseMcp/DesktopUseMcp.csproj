@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>DesktopUseMcp</AssemblyName>
     <RootNamespace>DesktopUseMcp</RootNamespace>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Authors>Antigravity (Google DeepMind); enginepa</Authors>
     <Description>Native Windows Computer Use MCP server providing DPI-aware screenshots, mouse/keyboard input, window management, and UI Automation over stdio JSON-RPC.</Description>
     <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>

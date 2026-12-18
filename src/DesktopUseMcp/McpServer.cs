@@ -128,7 +128,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "desktop-use", version = "1.2.0" },
+                    serverInfo = new { name = "desktop-use", version = "1.2.1" },
                 }) : null;
             }
 
@@ -387,11 +387,13 @@ public sealed class McpServer
         if (!string.IsNullOrWhiteSpace(aroundElementId))
         {
             SnapshotElement el = _snapshotEngine.ResolveElement(aroundElementId, snapshotId);
-            region = new ScreenCapture.CaptureRegion(
+            Rectangle rawRect = new(
                 el.X - padding,
                 el.Y - padding,
                 Math.Max(1, el.Width + padding * 2),
                 Math.Max(1, el.Height + padding * 2));
+            Rectangle clamped = ScreenCapture.ClampToBounds(rawRect, System.Windows.Forms.SystemInformation.VirtualScreen);
+            region = new ScreenCapture.CaptureRegion(clamped.X, clamped.Y, clamped.Width, clamped.Height);
             captureMode = "around_element";
         }
         else if (region is not null || (x.HasValue && y.HasValue && width.HasValue && height.HasValue))

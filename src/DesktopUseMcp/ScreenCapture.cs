@@ -73,6 +73,20 @@ public static class ScreenCapture
         };
     }
 
+    internal static Rectangle ClampToBounds(Rectangle candidate, Rectangle container)
+    {
+        if (container.Width <= 0 || container.Height <= 0)
+        {
+            return new Rectangle(candidate.X, candidate.Y, Math.Max(1, candidate.Width), Math.Max(1, candidate.Height));
+        }
+
+        int left = Math.Clamp(candidate.Left, container.Left, container.Right - 1);
+        int top = Math.Clamp(candidate.Top, container.Top, container.Bottom - 1);
+        int right = Math.Clamp(candidate.Right, left + 1, container.Right);
+        int bottom = Math.Clamp(candidate.Bottom, top + 1, container.Bottom);
+        return new Rectangle(left, top, Math.Max(1, right - left), Math.Max(1, bottom - top));
+    }
+
     internal static Rectangle ResolveBounds(
         int? displayIndex = null,
         bool allMonitors = false,
@@ -212,7 +226,8 @@ public static class ScreenCapture
             {
                 var codec = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
                 using var encParams = new EncoderParameters(1);
-                encParams.Param[0] = new EncoderParameter(Encoder.Quality, Math.Clamp(quality, 30, 100));
+                using var qualityParam = new EncoderParameter(Encoder.Quality, Math.Clamp(quality, 30, 100));
+                encParams.Param[0] = qualityParam;
                 finalBmp.Save(ms, codec, encParams);
             }
 
