@@ -223,4 +223,131 @@ public class V11FeaturesTests
             Assert.Contains(key, props.Select(p => p.Key));
         }
     }
+
+    [Fact]
+    public void HandleToolCall_RejectsUnknownParametersAndUnknownRegionProperties()
+    {
+        var server = new McpServer();
+
+        var badSnapshot = JsonNode.Parse("""
+            {"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"get_screen_snapshot","arguments":{"forceOcr":true,"includeOcr":true}}}
+            """)!.AsObject();
+        var badSnapshotResp = server.HandleMessage(badSnapshot)!;
+        Assert.True(badSnapshotResp["result"]!["isError"]!.GetValue<bool>());
+        string errText = badSnapshotResp["result"]!["content"]![0]!["text"]!.GetValue<string>();
+        Assert.Contains("forceOcr", errText);
+        Assert.Contains("includeOcr", errText);
+        Assert.Contains("ocrMode", errText);
+
+        var badRegion = JsonNode.Parse("""
+            {"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"get_screen_snapshot","arguments":{"region":{"x":0,"y":0,"width":100,"height":40,"extra":1}}}}
+            """)!.AsObject();
+        var badRegionResp = server.HandleMessage(badRegion)!;
+        Assert.True(badRegionResp["result"]!["isError"]!.GetValue<bool>());
+        Assert.Contains("extra", badRegionResp["result"]!["content"]![0]!["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void RawInputTools_RequireForegroundHwnd_BlocksMismatchAndAllowsMatch()
+    {
+        int clickCount = 0;
+        int typeCount = 0;
+        var server = new McpServer(
+            new SnapshotEngine(),
+            getForegroundWindow: () => 0x002312FA,
+            clickMouse: (_, _, _, _) => clickCount++,
+            typeTextWithMode: (_, _, _, _) => typeCount++);
+
+        // Mismatched hwnd blocks click without firing native callback
+        var blockedClick = JsonNode.Parse("""
+            {"jsonrpc":"2.0","id":203,"method":"tools/call","params":{"name":"mouse_click","arguments":{"x":100,"y":100,"requireForegroundHwnd":"0x03C60AFA"}}}
+            """)!.AsObject();
+        var blockedResp = server.HandleMessage(blockedClick)!;
+        Assert.True(blockedResp["result"]!["isError"]!.GetValue<bool>());
+        Assert.Equal(SnapshotErrorCodes.FocusChanged, blockedResp["result"]!["code"]!.GetValue<string>());
+        Assert.Equal(0, clickCount);
+
+        // Matched hwnd (hex string) allows click
+        var allowedClick = JsonNode.Parse("""
+            {"jsonrpc":"2.0","id":204,"method":"tools/call","params":{"name":"mouse_click","arguments":{"x":100,"y":100,"requireForegroundHwnd":"0x002312FA"}}}
+            """)!.AsObject();
+        var allowedResp = server.HandleMessage(allowedClick)!;
+        Assert.Null(allowedResp["result"]!["isError"]);
+        Assert.Equal(1, clickCount);
+
+        // Mismatched hwnd (decimal integer) blocks type_text
+        var blockedType = JsonNode.Parse("""
+            {"jsonrpc":"2.0","id":205,"method":"tools/call","params":{"name":"type_text","arguments":{"text":"powershell","mode":"scancode","requireForegroundHwnd":12345}}}
+            """)!.AsObject();
+        var blockedTypeResp = server.HandleMessage(blockedType)!;
+        Assert.True(blockedTypeResp["result"]!["isError"]!.GetValue<bool>());
+        Assert.Equal(SnapshotErrorCodes.FocusChanged, blockedTypeResp["result"]!["code"]!.GetValue<string>());
+        Assert.Equal(0, typeCount);
+    }
+
+    [Fact]
+    public void SnapshotAndInputSchemas_ExposeRegionAndForegroundGuard()
+    {
+        var server = new McpServer();
+        var req = JsonNode.Parse("""{"jsonrpc":"2.0","id":206,"method":"tools/list"}""")!.AsObject();
+        var tools = server.HandleMessage(req)!["result"]!["tools"]!.AsArray();
+
+        var snapshotProps = tools.Single(t => t!["name"]!.GetValue<string>() == "get_screen_snapshot")!["inputSchema"]!["properties"]!.AsObject();
+        Assert.Contains("region", snapshotProps.Select(p => p.Key));
+
+        foreach (string toolName in new[] { "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll", "type_text", "key_press" })
+        {
+            var props = tools.Single(t => t!["name"]!.GetValue<string>() == toolName)!["inputSchema"]!["properties"]!.AsObject();
+            Assert.Contains("requireForegroundHwnd", props.Select(p => p.Key));
+        }
+    }
+
+    [Fact]
+    public void SnapshotEngine_UsesRequestedOcrRegionWhenProvided()
+    {
+        System.Drawing.Rectangle? capturedBounds = null;
+        var ocr = new StubOcrProvider(bounds =>
+        {
+            capturedBounds = bounds;
+            return new OcrRecognitionResult(OcrProvider.StatusOk, [new OcrTextItem("https://example.com", 120, 60, 180, 20)]);
+        });
+        var resolver = new StubWindowResolver(new TargetWindowInfo(0x1234, "Edge", 1.0, new System.Drawing.Rectangle(0, 0, 1920, 1080)));
+        var uia = new StubUiaReader();
+        var engine = new SnapshotEngine(uia, ocr, resolver);
+
+        var requested = new System.Drawing.Rectangle(100, 50, 400, 40);
+        string text = engine.GetSnapshot(new SnapshotOptions { OcrMode = "force", OcrRegion = requested });
+
+        Assert.Equal(requested, capturedBounds);
+        Assert.Contains("https://example.com", text);
+    }
+
+    private sealed class StubOcrProvider(Func<System.Drawing.Rectangle, OcrRecognitionResult> handler) : IOcrProvider
+    {
+        public OcrRecognitionResult Recognize(System.Drawing.Rectangle screenBounds) => handler(screenBounds);
+    }
+
+    private sealed class StubWindowResolver(TargetWindowInfo info) : IWindowResolver
+    {
+        public TargetWindowInfo Resolve(SnapshotOptions options) => info;
+    }
+
+    private sealed class StubUiaReader : IUiaTreeReader
+    {
+        public IUiaNode GetRoot(long hwnd) => new EmptyUiaNode();
+    }
+
+    private sealed class EmptyUiaNode : IUiaNode
+    {
+        public string Name => string.Empty;
+        public string Role => "Window";
+        public string Value => string.Empty;
+        public bool IsOffscreen => false;
+        public bool IsKeyboardFocusable => false;
+        public double RectX => 0;
+        public double RectY => 0;
+        public double RectWidth => 1920;
+        public double RectHeight => 1080;
+        public IEnumerable<IUiaNode> GetChildren() => [];
+    }
 }

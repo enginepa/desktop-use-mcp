@@ -106,6 +106,7 @@ public sealed class SnapshotOptions
     public string OcrMode { get; init; } = "auto";
     public int MinUiaNodes { get; init; } = 8;
     public bool DiffFromLast { get; init; }
+    public Rectangle? OcrRegion { get; init; }
 
     internal SnapshotOptions Normalize() => new()
     {
@@ -117,6 +118,7 @@ public sealed class SnapshotOptions
         OcrMode = NormalizeOcrMode(OcrMode),
         MinUiaNodes = Math.Clamp(MinUiaNodes, 0, 2000),
         DiffFromLast = DiffFromLast,
+        OcrRegion = OcrRegion,
     };
 
     internal static string NormalizeOcrMode(string? mode) =>
@@ -221,10 +223,14 @@ public sealed class SnapshotEngine
         }
         else
         {
+            Rectangle ocrBounds = opts.OcrRegion is Rectangle requested && !requested.IsEmpty
+                ? requested
+                : target.ClientBounds;
+
             OcrRecognitionResult ocrResult;
             try
             {
-                ocrResult = _ocrProvider.Recognize(target.ClientBounds);
+                ocrResult = _ocrProvider.Recognize(ocrBounds);
             }
             catch (Win32Exception ex)
             {

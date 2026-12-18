@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
 
+using System.Drawing;
 using System.Globalization;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -170,6 +171,32 @@ public sealed class McpServer
         return HandleToolCall(idNode, paramsObj);
     }
 
+    private static readonly Lazy<Dictionary<string, HashSet<string>>> ToolAllowedParams = new(() =>
+    {
+        var map = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        JsonArray? tools = JsonSerializer.SerializeToNode(GetToolDefinitions(), JsonOpts)?.AsArray();
+        if (tools is null) return map;
+
+        foreach (JsonNode? tool in tools)
+        {
+            string? toolName = tool?["name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(toolName)) continue;
+
+            var allowed = new HashSet<string>(StringComparer.Ordinal);
+            if (tool?["inputSchema"]?["properties"] is JsonObject props)
+            {
+                foreach (var kv in props)
+                {
+                    allowed.Add(kv.Key);
+                }
+            }
+
+            map[toolName] = allowed;
+        }
+
+        return map;
+    });
+
     private JsonObject HandleToolCall(JsonNode idNode, JsonObject? paramsObj)
     {
         string name = paramsObj?["name"]?.GetValue<string>() ?? string.Empty;
@@ -177,6 +204,8 @@ public sealed class McpServer
 
         try
         {
+            ValidateToolArguments(name, args);
+
             object resultPayload = name switch
             {
                 "get_screen_info" => TextResult(ScreenCapture.GetScreenInfo()),
@@ -226,8 +255,67 @@ public sealed class McpServer
         }
     }
 
+    private static void ValidateToolArguments(string name, JsonObject args)
+    {
+        if (!ToolAllowedParams.Value.TryGetValue(name, out HashSet<string>? allowed))
+        {
+            return;
+        }
+
+        List<string>? unknown = null;
+        foreach (var kv in args)
+        {
+            if (!allowed.Contains(kv.Key))
+            {
+                unknown ??= new List<string>();
+                unknown.Add(kv.Key);
+            }
+        }
+
+        if (unknown is not null)
+        {
+            string allowedText = allowed.Count == 0
+                ? "无"
+                : string.Join(", ", allowed.OrderBy(k => k, StringComparer.Ordinal));
+            throw new ArgumentException($"未知参数: {string.Join(", ", unknown)}（工具 {name} 允许的参数: {allowedText}）");
+        }
+    }
+
+    private static ScreenCapture.CaptureRegion? ParseRegion(JsonObject args)
+    {
+        if (args["region"] is JsonObject regionObj)
+        {
+            foreach (var kv in regionObj)
+            {
+                if (kv.Key is not ("x" or "y" or "width" or "height"))
+                {
+                    throw new ArgumentException($"未知 region 参数: {kv.Key}（允许: x, y, width, height）");
+                }
+            }
+
+            int rx = RequireInt(regionObj, "x");
+            int ry = RequireInt(regionObj, "y");
+            int rw = RequireInt(regionObj, "width");
+            int rh = RequireInt(regionObj, "height");
+            if (rw <= 0 || rh <= 0)
+            {
+                throw new ArgumentException("region.width 与 region.height 必须大于 0");
+            }
+
+            return new ScreenCapture.CaptureRegion(rx, ry, rw, rh);
+        }
+
+        if (args["region"] is not null)
+        {
+            throw new ArgumentException("region 必须是包含 x/y/width/height 的对象");
+        }
+
+        return null;
+    }
+
     private object HandleScreenSnapshot(JsonObject args)
     {
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
         var options = new SnapshotOptions
         {
             WindowHandle = GetWindowHandleNullable(args, "windowHandle"),
@@ -238,6 +326,7 @@ public sealed class McpServer
             OcrMode = GetString(args, "ocrMode") ?? "auto",
             MinUiaNodes = GetInt(args, "minUiaNodes", 8),
             DiffFromLast = GetBool(args, "diffFromLast", false),
+            OcrRegion = region is null ? null : new Rectangle(region.X, region.Y, region.Width, region.Height),
         };
 
         string text = _snapshotEngine.GetSnapshot(options);
@@ -246,24 +335,7 @@ public sealed class McpServer
 
     private static object HandleScreenshot(JsonObject args)
     {
-        ScreenCapture.CaptureRegion? region = null;
-        if (args["region"] is JsonObject regionObj)
-        {
-            int rx = RequireInt(regionObj, "x");
-            int ry = RequireInt(regionObj, "y");
-            int rw = RequireInt(regionObj, "width");
-            int rh = RequireInt(regionObj, "height");
-            if (rw <= 0 || rh <= 0)
-            {
-                throw new ArgumentException("region.width 与 region.height 必须大于 0");
-            }
-
-            region = new ScreenCapture.CaptureRegion(rx, ry, rw, rh);
-        }
-        else if (args["region"] is not null)
-        {
-            throw new ArgumentException("region 必须是包含 x/y/width/height 的对象");
-        }
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
 
         long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
 
@@ -310,23 +382,7 @@ public sealed class McpServer
 
     private static object HandleFindIcon(JsonObject args)
     {
-        ScreenCapture.CaptureRegion? region = null;
-        if (args["region"] is JsonObject regionObj)
-        {
-            int rx = RequireInt(regionObj, "x");
-            int ry = RequireInt(regionObj, "y");
-            int rw = RequireInt(regionObj, "width");
-            int rh = RequireInt(regionObj, "height");
-            if (rw <= 0 || rh <= 0)
-            {
-                throw new ArgumentException("region.width 与 region.height 必须大于 0");
-            }
-            region = new ScreenCapture.CaptureRegion(rx, ry, rw, rh);
-        }
-        else if (args["region"] is not null)
-        {
-            throw new ArgumentException("region 必须是包含 x/y/width/height 的对象");
-        }
+        ScreenCapture.CaptureRegion? region = ParseRegion(args);
 
         string? iconName = GetString(args, "iconName");
         string? templatePath = GetString(args, "templatePath");
@@ -614,8 +670,31 @@ public sealed class McpServer
         };
     }
 
-    private static object HandleMouseMove(JsonObject args)
+    private void EnsureRequiredForeground(JsonObject args)
     {
+        long? requiredHwnd = GetWindowHandleNullable(args, "requireForegroundHwnd");
+        if (requiredHwnd is null || requiredHwnd.Value == 0) return;
+
+        long foreground = _getForegroundWindow();
+        if (foreground == requiredHwnd.Value) return;
+
+        if (foreground == 0)
+        {
+            throw new SnapshotException(
+                SnapshotErrorCodes.DesktopUnavailable,
+                $"{SnapshotErrorCodes.DesktopUnavailable}: 当前没有前台窗口（可能处于锁屏或 UAC 安全桌面）。",
+                requiredHwnd.Value);
+        }
+
+        throw new SnapshotException(
+            SnapshotErrorCodes.FocusChanged,
+            $"{SnapshotErrorCodes.FocusChanged}: 前台窗口不匹配（要求 hwnd=0x{requiredHwnd.Value:X8}, 当前 foreground=0x{foreground:X8}），已拦截输入。",
+            requiredHwnd.Value);
+    }
+
+    private object HandleMouseMove(JsonObject args)
+    {
+        EnsureRequiredForeground(args);
         int x = RequireInt(args, "x");
         int y = RequireInt(args, "y");
         NativeInput.MoveMouse(x, y);
@@ -624,6 +703,7 @@ public sealed class McpServer
 
     private object HandleMouseClick(JsonObject args)
     {
+        EnsureRequiredForeground(args);
         int x = RequireInt(args, "x");
         int y = RequireInt(args, "y");
         string button = GetString(args, "button") ?? "left";
@@ -657,8 +737,9 @@ public sealed class McpServer
         return TextResult(new { clicked = new { x, y, button, clicks }, visualCheck });
     }
 
-    private static object HandleMouseDrag(JsonObject args)
+    private object HandleMouseDrag(JsonObject args)
     {
+        EnsureRequiredForeground(args);
         int startX = RequireInt(args, "startX");
         int startY = RequireInt(args, "startY");
         int endX = RequireInt(args, "endX");
@@ -669,8 +750,9 @@ public sealed class McpServer
         return TextResult(new { dragged = new { startX, startY, endX, endY, button } });
     }
 
-    private static object HandleMouseScroll(JsonObject args)
+    private object HandleMouseScroll(JsonObject args)
     {
+        EnsureRequiredForeground(args);
         int? x = GetIntNullable(args, "x");
         int? y = GetIntNullable(args, "y");
         int deltaY = GetInt(args, "deltaY", 0);
@@ -681,6 +763,7 @@ public sealed class McpServer
 
     private object HandleTypeText(JsonObject args)
     {
+        EnsureRequiredForeground(args);
         string text = args["text"]?.GetValue<string>() ?? throw new ArgumentException("缺少 text 参数");
         int delayMs = GetInt(args, "delayMs", 4);
         string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
@@ -689,8 +772,9 @@ public sealed class McpServer
         return TextResult(new { typedLength = text.Length, mode });
     }
 
-    private static object HandleKeyPress(JsonObject args)
+    private object HandleKeyPress(JsonObject args)
     {
+        EnsureRequiredForeground(args);
         var keys = new List<string>();
         if (args["keys"] is JsonArray arr)
         {
@@ -875,7 +959,20 @@ public sealed class McpServer
                     timeoutMs = new { type = "integer", @default = 2500, description = "遍历超时预算 200-10000ms（默认 2500）。" },
                     ocrMode = new { type = "string", @enum = new[] { "auto", "force", "off" }, @default = "auto", description = "OCR 融合模式（默认 auto）。" },
                     minUiaNodes = new { type = "integer", @default = 8, description = "auto 模式触发 OCR 的 UIA 有效节点阈值（默认 8）。" },
-                    diffFromLast = new { type = "boolean", @default = false, description = "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 差异。" }
+                    diffFromLast = new { type = "boolean", @default = false, description = "为 true 时仅输出相对上次快照的 ADDED/REMOVED/CHANGED 差异。" },
+                    region = new
+                    {
+                        type = "object",
+                        description = "可选物理像素 OCR 裁剪区域 {x, y, width, height}（仅对指定小文字区域做 OCR 可显著提升远控清晰度与速度）。",
+                        properties = new
+                        {
+                            x = new { type = "integer" },
+                            y = new { type = "integer" },
+                            width = new { type = "integer" },
+                            height = new { type = "integer" }
+                        },
+                        required = new[] { "x", "y", "width", "height" }
+                    }
                 }
             }
         },
@@ -960,7 +1057,8 @@ public sealed class McpServer
                 properties = new
                 {
                     x = new { type = "integer" },
-                    y = new { type = "integer" }
+                    y = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
                 }
             }
         },
@@ -980,7 +1078,8 @@ public sealed class McpServer
                     clicks = new { type = "integer", description = "点击次数 1-3（默认 1，双击填 2）。" },
                     verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
                     verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
-                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" }
+                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
                 }
             }
         },
@@ -999,7 +1098,8 @@ public sealed class McpServer
                     endX = new { type = "integer" },
                     endY = new { type = "integer" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
-                    steps = new { type = "integer" }
+                    steps = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
                 }
             }
         },
@@ -1015,7 +1115,8 @@ public sealed class McpServer
                     x = new { type = "integer" },
                     y = new { type = "integer" },
                     deltaY = new { type = "integer" },
-                    deltaX = new { type = "integer" }
+                    deltaX = new { type = "integer" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
                 }
             }
         },
@@ -1032,7 +1133,8 @@ public sealed class McpServer
                     text = new { type = "string" },
                     mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
                     delayMs = new { type = "integer", description = "逐字符输入间隔毫秒数（默认 4；scancode 最小 6）。" },
-                    settleMs = new { type = "integer", @default = 60, description = "clipboard 模式写入剪贴板后等待同步的毫秒数 20-500（默认 60）。" }
+                    settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
                 }
             }
         },
@@ -1047,7 +1149,8 @@ public sealed class McpServer
                 {
                     key = new { type = "string", description = "单键或用 + 连接的组合键，如 'ctrl+s'、'enter'。" },
                     keys = new { type = "array", items = new { type = "string" }, description = "按键数组，如 ['ctrl','shift','esc']。" },
-                    useScancode = new { type = "boolean", @default = false, description = "为 true 时使用纯 KEYEVENTF_SCANCODE 硬件扫描码发送（适合远控与游戏窗口）。" }
+                    useScancode = new { type = "boolean", @default = false, description = "为 true 时使用纯 KEYEVENTF_SCANCODE 硬件扫描码发送（适合远控与游戏窗口）。" },
+                    requireForegroundHwnd = new { type = new[] { "integer", "string" }, description = "可选原子前台校验 HWND（十进制或 0x 十六进制）；不匹配时返回 ERR_FOCUS_CHANGED 并拦截输入。" }
                 }
             }
         },
@@ -1086,7 +1189,7 @@ public sealed class McpServer
                     snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
                     text = new { type = "string" },
                     mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
-                    settleMs = new { type = "integer", @default = 60, description = "clipboard 模式写入剪贴板后等待同步的毫秒数 20-500（默认 60）。" },
+                    settleMs = new { type = "integer", @default = 60, description = "clipboard 同步或 scancode 尾字符冲刷等待毫秒数 20-500（默认 60）。" },
                     clearFirst = new { type = "boolean", @default = false, description = "为 true 时先发送 Ctrl+A 与 BackSpace。" },
                     submit = new { type = "boolean", @default = false, description = "为 true 时末尾发送 Enter。" },
                     autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" }

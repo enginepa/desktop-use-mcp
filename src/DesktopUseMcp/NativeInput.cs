@@ -356,7 +356,7 @@ public static class NativeInput
         switch (normalized)
         {
             case "scancode":
-                TypeScancodeText(text, Math.Max(delayMs, 6));
+                TypeScancodeText(text, Math.Max(delayMs, 6), settleMs);
                 break;
             case "clipboard":
                 PasteTextViaClipboard(text, settleMs);
@@ -376,8 +376,9 @@ public static class NativeInput
             _ => throw new ArgumentException($"不支持的输入模式: {mode}（可选: unicode, scancode, clipboard）"),
         };
 
-    public static void TypeScancodeText(string text, int delayMs = 8)
+    public static void TypeScancodeText(string text, int delayMs = 8, int settleMs = 60)
     {
+        int clampedSettle = settleMs > 0 ? Math.Clamp(settleMs, 20, 500) : 0;
         InputGuard.RunSerialized(() =>
         {
             try
@@ -403,6 +404,11 @@ public static class NativeInput
                     }
 
                     if (delayMs > 0) Thread.Sleep(delayMs);
+                }
+
+                if (text.Length > 0 && clampedSettle > 0)
+                {
+                    Thread.Sleep(clampedSettle);
                 }
             }
             finally
