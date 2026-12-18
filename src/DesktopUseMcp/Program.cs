@@ -30,6 +30,7 @@ internal static class Program
         }
 
         NativeInput.EnsureDpiAwareness();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => InputGuard.ReleaseAllHeldInputs();
 
         var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         Console.InputEncoding = utf8NoBom;
@@ -39,34 +40,41 @@ internal static class Program
         using var reader = new StreamReader(Console.OpenStandardInput(), utf8NoBom, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
         using var writer = new StreamWriter(Console.OpenStandardOutput(), utf8NoBom, leaveOpen: true) { AutoFlush = true };
 
-        string? line;
-        while ((line = reader.ReadLine()) is not null)
+        try
         {
-            string trimmed = line.Trim();
-            if (trimmed.Length == 0) continue;
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                string trimmed = line.Trim();
+                if (trimmed.Length == 0) continue;
 
-            try
-            {
-                if (JsonNode.Parse(trimmed) is not JsonObject msg)
+                try
                 {
-                    WriteError(writer, null, -32600, "Invalid Request");
-                    continue;
-                }
+                    if (JsonNode.Parse(trimmed) is not JsonObject msg)
+                    {
+                        WriteError(writer, null, -32600, "Invalid Request");
+                        continue;
+                    }
 
-                JsonObject? resp = server.HandleMessage(msg);
-                if (resp is not null)
+                    JsonObject? resp = server.HandleMessage(msg);
+                    if (resp is not null)
+                    {
+                        writer.WriteLine(resp.ToJsonString());
+                    }
+                }
+                catch (JsonException)
                 {
-                    writer.WriteLine(resp.ToJsonString());
+                    WriteError(writer, null, -32700, "Parse error");
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[desktop-use-mcp] unhandled error: {ex.Message}");
                 }
             }
-            catch (JsonException)
-            {
-                WriteError(writer, null, -32700, "Parse error");
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"[desktop-use-mcp] unhandled error: {ex.Message}");
-            }
+        }
+        finally
+        {
+            InputGuard.ReleaseAllHeldInputs();
         }
 
         return 0;

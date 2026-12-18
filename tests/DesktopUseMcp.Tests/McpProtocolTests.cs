@@ -50,7 +50,7 @@ public class McpProtocolTests
     }
 
     [Fact]
-    public void ToolsList_ReturnsAll12Tools()
+    public void ToolsList_ReturnsAll15Tools()
     {
         var server = new McpServer();
         var req = JsonNode.Parse("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""")!.AsObject();
@@ -58,11 +58,78 @@ public class McpProtocolTests
         var resp = server.HandleMessage(req)!;
         var tools = resp["result"]!["tools"]!.AsArray();
 
-        Assert.Equal(12, tools.Count);
+        Assert.Equal(15, tools.Count);
         var names = tools.Select(t => t!["name"]!.GetValue<string>()).ToHashSet();
-        Assert.Contains("take_screenshot", names);
-        Assert.Contains("mouse_click", names);
-        Assert.Contains("get_ui_elements", names);
+        foreach (string expected in new[]
+                 {
+                     "get_screen_info", "get_screen_snapshot", "take_screenshot",
+                     "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
+                     "type_text", "key_press", "click_element", "type_into_element",
+                     "list_windows", "focus_window", "get_ui_elements", "wait_ms",
+                 })
+        {
+            Assert.Contains(expected, names);
+        }
+
+        Assert.Equal(15, names.Count);
+    }
+
+    [Fact]
+    public void TakeScreenshotSchema_IncludesTier3RegionAndCompressionParameters()
+    {
+        var server = new McpServer();
+        var req = JsonNode.Parse("""{"jsonrpc":"2.0","id":31,"method":"tools/list"}""")!.AsObject();
+        var tools = server.HandleMessage(req)!["result"]!["tools"]!.AsArray();
+        var takeScreenshot = tools.Single(t => t!["name"]!.GetValue<string>() == "take_screenshot")!;
+        var props = takeScreenshot["inputSchema"]!["properties"]!.AsObject();
+
+        Assert.Equal(1280, props["maxWidth"]!["default"]!.GetValue<int>());
+        Assert.Equal("jpeg", props["format"]!["default"]!.GetValue<string>());
+        Assert.Equal(75, props["quality"]!["default"]!.GetValue<int>());
+        Assert.Contains("windowHandle", props.Select(p => p.Key));
+        Assert.NotNull(props["region"]);
+        Assert.Equal("object", props["region"]!["type"]!.GetValue<string>());
+        var regionProps = props["region"]!["properties"]!.AsObject();
+        Assert.Contains("x", regionProps.Select(p => p.Key));
+        Assert.Contains("y", regionProps.Select(p => p.Key));
+        Assert.Contains("width", regionProps.Select(p => p.Key));
+        Assert.Contains("height", regionProps.Select(p => p.Key));
+    }
+
+    [Fact]
+    public void TextFirstToolSchemas_ExposeSnapshotAndElementParameters()
+    {
+        var server = new McpServer();
+        var req = JsonNode.Parse("""{"jsonrpc":"2.0","id":32,"method":"tools/list"}""")!.AsObject();
+        var tools = server.HandleMessage(req)!["result"]!["tools"]!.AsArray();
+
+        var snapshot = tools.Single(t => t!["name"]!.GetValue<string>() == "get_screen_snapshot")!;
+        var snapshotProps = snapshot["inputSchema"]!["properties"]!.AsObject();
+        foreach (string key in new[]
+                 {
+                     "windowHandle", "windowTitle", "maxElements", "maxDepth",
+                     "timeoutMs", "ocrMode", "minUiaNodes", "diffFromLast",
+                 })
+        {
+            Assert.Contains(key, snapshotProps.Select(p => p.Key));
+        }
+
+        var click = tools.Single(t => t!["name"]!.GetValue<string>() == "click_element")!;
+        var clickProps = click["inputSchema"]!["properties"]!.AsObject();
+        Assert.Contains(click["inputSchema"]!["required"]!.AsArray(), n => n!.GetValue<string>() == "elementId");
+        Assert.Contains("snapshotId", clickProps.Select(p => p.Key));
+        Assert.Contains("button", clickProps.Select(p => p.Key));
+        Assert.Contains("doubleClick", clickProps.Select(p => p.Key));
+        Assert.Contains("autoRefocus", clickProps.Select(p => p.Key));
+
+        var typeInto = tools.Single(t => t!["name"]!.GetValue<string>() == "type_into_element")!;
+        var typeIntoProps = typeInto["inputSchema"]!["properties"]!.AsObject();
+        var required = typeInto["inputSchema"]!["required"]!.AsArray();
+        Assert.Contains(required, n => n!.GetValue<string>() == "elementId");
+        Assert.Contains(required, n => n!.GetValue<string>() == "text");
+        Assert.Contains("clearFirst", typeIntoProps.Select(p => p.Key));
+        Assert.Contains("submit", typeIntoProps.Select(p => p.Key));
+        Assert.Contains("autoRefocus", typeIntoProps.Select(p => p.Key));
     }
 
     [Fact]
@@ -126,7 +193,21 @@ public class McpProtocolTests
     {
         string exePath = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "..", "..",
-            "src", "DesktopUseMcp", "bin", "Release", "net8.0-windows", "DesktopUseMcp.exe"));
+            "src", "DesktopUseMcp", "bin", "Release", "net8.0-windows10.0.19041.0", "DesktopUseMcp.exe"));
+
+        if (!File.Exists(exePath))
+        {
+            exePath = Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "src", "DesktopUseMcp", "bin", "Release", "net8.0-windows", "DesktopUseMcp.exe"));
+        }
+
+        if (!File.Exists(exePath))
+        {
+            exePath = Path.GetFullPath(Path.Combine(
+                AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "src", "DesktopUseMcp", "bin", "Debug", "net8.0-windows10.0.19041.0", "DesktopUseMcp.exe"));
+        }
 
         if (!File.Exists(exePath))
         {

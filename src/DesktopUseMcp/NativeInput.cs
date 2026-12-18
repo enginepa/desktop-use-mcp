@@ -76,6 +76,39 @@ public static class NativeInput
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+    internal static void SendKeyUp(ushort vk, bool extended)
+    {
+        var input = new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion
+            {
+                ki = new KEYBDINPUT
+                {
+                    wVk = vk,
+                    dwFlags = KEYEVENTF_KEYUP | (extended ? KEYEVENTF_EXTENDEDKEY : 0),
+                }
+            }
+        };
+        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+    }
+
+    internal static void SendMouseUp(string button)
+    {
+        uint upFlag = (button ?? string.Empty).ToLowerInvariant() switch
+        {
+            "right" => MOUSEEVENTF_RIGHTUP,
+            "middle" => MOUSEEVENTF_MIDDLEUP,
+            _ => MOUSEEVENTF_LEFTUP,
+        };
+        var input = new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } }
+        };
+        SendInput(1, [input], Marshal.SizeOf<INPUT>());
+    }
+
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
 
@@ -114,6 +147,11 @@ public static class NativeInput
 
     public static void MoveMouse(int x, int y)
     {
+        InputGuard.RunSerialized(() => MoveMouseCore(x, y));
+    }
+
+    private static void MoveMouseCore(int x, int y)
+    {
         var (nx, ny) = ToAbsoluteVirtualCoord(x, y);
         var input = new INPUT
         {
@@ -136,126 +174,172 @@ public static class NativeInput
 
     public static void ClickMouse(int x, int y, string button = "left", int clicks = 1)
     {
-        MoveMouse(x, y);
-        Thread.Sleep(25);
-
-        (uint downFlag, uint upFlag) = button.ToLowerInvariant() switch
+        InputGuard.RunSerialized(() =>
         {
-            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        };
-
-        int count = Math.Clamp(clicks, 1, 3);
-        for (int i = 0; i < count; i++)
-        {
-            var inputs = new INPUT[]
+            try
             {
-                new() { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } },
-                new() { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } },
-            };
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-            if (i < count - 1) Thread.Sleep(45);
-        }
+                MoveMouseCore(x, y);
+                Thread.Sleep(25);
+
+                string buttonName = NormalizeMouseButton(button);
+                (uint downFlag, uint upFlag) = buttonName switch
+                {
+                    "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                    _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                };
+
+                int count = Math.Clamp(clicks, 1, 3);
+                for (int i = 0; i < count; i++)
+                {
+                    var inputs = new INPUT[]
+                    {
+                        new() { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } },
+                        new() { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } },
+                    };
+                    InputGuard.TrackMouseDown(buttonName);
+                    SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                    InputGuard.TrackMouseUp(buttonName);
+                    if (i < count - 1) Thread.Sleep(45);
+                }
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+        });
     }
 
     public static void DragMouse(int startX, int startY, int endX, int endY, string button = "left", int steps = 12)
     {
-        MoveMouse(startX, startY);
-        Thread.Sleep(30);
-
-        (uint downFlag, uint upFlag) = button.ToLowerInvariant() switch
+        InputGuard.RunSerialized(() =>
         {
-            "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        };
+            try
+            {
+                MoveMouseCore(startX, startY);
+                Thread.Sleep(30);
 
-        var down = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
-        SendInput(1, [down], Marshal.SizeOf<INPUT>());
-        Thread.Sleep(30);
+                string buttonName = NormalizeMouseButton(button);
+                (uint downFlag, uint upFlag) = buttonName switch
+                {
+                    "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                    _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                };
 
-        int n = Math.Clamp(steps, 2, 60);
-        for (int i = 1; i <= n; i++)
-        {
-            int ix = startX + (int)Math.Round((endX - startX) * (i / (double)n));
-            int iy = startY + (int)Math.Round((endY - startY) * (i / (double)n));
-            MoveMouse(ix, iy);
-            Thread.Sleep(12);
-        }
+                var down = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = downFlag } } };
+                InputGuard.TrackMouseDown(buttonName);
+                SendInput(1, [down], Marshal.SizeOf<INPUT>());
+                Thread.Sleep(30);
 
-        var up = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
-        SendInput(1, [up], Marshal.SizeOf<INPUT>());
+                int n = Math.Clamp(steps, 2, 60);
+                for (int i = 1; i <= n; i++)
+                {
+                    int ix = startX + (int)Math.Round((endX - startX) * (i / (double)n));
+                    int iy = startY + (int)Math.Round((endY - startY) * (i / (double)n));
+                    MoveMouseCore(ix, iy);
+                    Thread.Sleep(12);
+                }
+
+                var up = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = upFlag } } };
+                SendInput(1, [up], Marshal.SizeOf<INPUT>());
+                InputGuard.TrackMouseUp(buttonName);
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+        });
     }
 
     public static void ScrollMouse(int? x, int? y, int deltaY, int deltaX = 0)
     {
-        if (x.HasValue && y.HasValue)
+        InputGuard.RunSerialized(() =>
         {
-            MoveMouse(x.Value, y.Value);
-            Thread.Sleep(20);
-        }
+            try
+            {
+                if (x.HasValue && y.HasValue)
+                {
+                    MoveMouseCore(x.Value, y.Value);
+                    Thread.Sleep(20);
+                }
 
-        var list = new List<INPUT>();
-        if (deltaY != 0)
-        {
-            list.Add(new INPUT
+                var list = new List<INPUT>();
+                if (deltaY != 0)
+                {
+                    list.Add(new INPUT
+                    {
+                        type = INPUT_MOUSE,
+                        u = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_WHEEL, mouseData = deltaY * 120 } }
+                    });
+                }
+                if (deltaX != 0)
+                {
+                    list.Add(new INPUT
+                    {
+                        type = INPUT_MOUSE,
+                        u = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_HWHEEL, mouseData = deltaX * 120 } }
+                    });
+                }
+                if (list.Count > 0)
+                {
+                    SendInput((uint)list.Count, [.. list], Marshal.SizeOf<INPUT>());
+                }
+            }
+            finally
             {
-                type = INPUT_MOUSE,
-                u = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_WHEEL, mouseData = deltaY * 120 } }
-            });
-        }
-        if (deltaX != 0)
-        {
-            list.Add(new INPUT
-            {
-                type = INPUT_MOUSE,
-                u = new InputUnion { mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_HWHEEL, mouseData = deltaX * 120 } }
-            });
-        }
-        if (list.Count > 0)
-        {
-            SendInput((uint)list.Count, [.. list], Marshal.SizeOf<INPUT>());
-        }
+                InputGuard.ReleaseAllHeldInputs();
+            }
+        });
     }
 
     public static void TypeUnicodeText(string text, int delayMs = 4)
     {
-        for (int i = 0; i < text.Length; i++)
+        InputGuard.RunSerialized(() =>
         {
-            char ch = text[i];
-            if (ch == '\r') continue;
-            if (ch == '\n')
+            try
             {
-                SendVirtualKey(0x0D, false);
-                if (delayMs > 0) Thread.Sleep(delayMs);
-                continue;
-            }
-
-            if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
-            {
-                char low = text[++i];
-                var pairInputs = new INPUT[]
+                for (int i = 0; i < text.Length; i++)
                 {
-                    new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE } } },
-                    new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
-                    new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = low, dwFlags = KEYEVENTF_UNICODE } } },
-                    new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = low, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
-                };
-                SendInput((uint)pairInputs.Length, pairInputs, Marshal.SizeOf<INPUT>());
-            }
-            else
-            {
-                var inputs = new INPUT[]
-                {
-                    new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE } } },
-                    new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
-                };
-                SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-            }
+                    char ch = text[i];
+                    if (ch == '\r') continue;
+                    if (ch == '\n')
+                    {
+                        SendVirtualKey(0x0D, false);
+                        if (delayMs > 0) Thread.Sleep(delayMs);
+                        continue;
+                    }
 
-            if (delayMs > 0) Thread.Sleep(delayMs);
-        }
+                    if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    {
+                        char low = text[++i];
+                        var pairInputs = new INPUT[]
+                        {
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE } } },
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = low, dwFlags = KEYEVENTF_UNICODE } } },
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = low, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
+                        };
+                        SendInput((uint)pairInputs.Length, pairInputs, Marshal.SizeOf<INPUT>());
+                    }
+                    else
+                    {
+                        var inputs = new INPUT[]
+                        {
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE } } },
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
+                        };
+                        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                    }
+
+                    if (delayMs > 0) Thread.Sleep(delayMs);
+                }
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+        });
     }
 
     public static void PressHotkey(IReadOnlyList<string> keys)
@@ -263,35 +347,54 @@ public static class NativeInput
         if (keys.Count == 0) throw new ArgumentException("keys 不能为空");
 
         var mapped = keys.Select(MapKey).ToList();
-        var downs = mapped.Select(k => new INPUT
+
+        InputGuard.RunSerialized(() =>
         {
-            type = INPUT_KEYBOARD,
-            u = new InputUnion
+            try
             {
-                ki = new KEYBDINPUT
+                var downs = mapped.Select(k => new INPUT
                 {
-                    wVk = k.vk,
-                    dwFlags = k.extended ? KEYEVENTF_EXTENDEDKEY : 0,
+                    type = INPUT_KEYBOARD,
+                    u = new InputUnion
+                    {
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = k.vk,
+                            dwFlags = k.extended ? KEYEVENTF_EXTENDEDKEY : 0,
+                        }
+                    }
+                }).ToArray();
+
+                var ups = mapped.AsEnumerable().Reverse().Select(k => new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    u = new InputUnion
+                    {
+                        ki = new KEYBDINPUT
+                        {
+                            wVk = k.vk,
+                            dwFlags = KEYEVENTF_KEYUP | (k.extended ? KEYEVENTF_EXTENDEDKEY : 0),
+                        }
+                    }
+                }).ToArray();
+
+                foreach (var k in mapped)
+                {
+                    InputGuard.TrackKeyDown(k.vk, k.extended);
+                }
+                SendInput((uint)downs.Length, downs, Marshal.SizeOf<INPUT>());
+                Thread.Sleep(25);
+                SendInput((uint)ups.Length, ups, Marshal.SizeOf<INPUT>());
+                foreach (var k in mapped)
+                {
+                    InputGuard.TrackKeyUp(k.vk);
                 }
             }
-        }).ToArray();
-
-        var ups = mapped.AsEnumerable().Reverse().Select(k => new INPUT
-        {
-            type = INPUT_KEYBOARD,
-            u = new InputUnion
+            finally
             {
-                ki = new KEYBDINPUT
-                {
-                    wVk = k.vk,
-                    dwFlags = KEYEVENTF_KEYUP | (k.extended ? KEYEVENTF_EXTENDEDKEY : 0),
-                }
+                InputGuard.ReleaseAllHeldInputs();
             }
-        }).ToArray();
-
-        SendInput((uint)downs.Length, downs, Marshal.SizeOf<INPUT>());
-        Thread.Sleep(25);
-        SendInput((uint)ups.Length, ups, Marshal.SizeOf<INPUT>());
+        });
     }
 
     private static void SendVirtualKey(ushort vk, bool extended)
@@ -302,8 +405,18 @@ public static class NativeInput
             new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = ext } } },
             new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = ext | KEYEVENTF_KEYUP } } },
         };
+        InputGuard.TrackKeyDown(vk, extended);
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+        InputGuard.TrackKeyUp(vk);
     }
+
+    private static string NormalizeMouseButton(string? button) =>
+        (button ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "right" => "right",
+            "middle" => "middle",
+            _ => "left",
+        };
 
     internal static (ushort vk, bool extended) MapKey(string raw)
     {

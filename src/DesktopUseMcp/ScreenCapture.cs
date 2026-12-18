@@ -1,16 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 Antigravity (Google DeepMind) & enginepa
 
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace DesktopUseMcp;
 
 public static class ScreenCapture
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    public sealed record CaptureRegion(int X, int Y, int Width, int Height);
+
     public sealed record ScreenInfoItem(
         int Index,
         string DeviceName,
@@ -57,6 +73,66 @@ public static class ScreenCapture
         };
     }
 
+    internal static Rectangle ResolveBounds(
+        int? displayIndex = null,
+        bool allMonitors = false,
+        int? x = null,
+        int? y = null,
+        int? width = null,
+        int? height = null,
+        CaptureRegion? region = null,
+        long? windowHandle = null)
+    {
+        if (region is not null)
+        {
+            if (region.Width <= 0 || region.Height <= 0)
+            {
+                throw new ArgumentException("region.width 与 region.height 必须大于 0");
+            }
+
+            return new Rectangle(region.X, region.Y, region.Width, region.Height);
+        }
+
+        if (x.HasValue && y.HasValue && width.HasValue && height.HasValue)
+        {
+            return new Rectangle(x.Value, y.Value, Math.Max(1, width.Value), Math.Max(1, height.Value));
+        }
+
+        if (windowHandle.HasValue && windowHandle.Value != 0)
+        {
+            IntPtr hwnd = new(windowHandle.Value);
+            if (!IsWindow(hwnd))
+            {
+                throw new ArgumentException($"未找到窗口 hwnd=0x{windowHandle.Value:X}");
+            }
+
+            if (!GetWindowRect(hwnd, out RECT rect))
+            {
+                throw new ArgumentException($"无法读取窗口边界 hwnd=0x{windowHandle.Value:X}");
+            }
+
+            int w = rect.Right - rect.Left;
+            int h = rect.Bottom - rect.Top;
+            if (w <= 0 || h <= 0)
+            {
+                throw new ArgumentException($"窗口尺寸无效 hwnd=0x{windowHandle.Value:X}");
+            }
+
+            return new Rectangle(rect.Left, rect.Top, w, h);
+        }
+
+        if (allMonitors)
+        {
+            return SystemInformation.VirtualScreen;
+        }
+
+        var screens = Screen.AllScreens;
+        Screen target = displayIndex.HasValue && displayIndex.Value >= 0 && displayIndex.Value < screens.Length
+            ? screens[displayIndex.Value]
+            : (Screen.PrimaryScreen ?? screens[0]);
+        return target.Bounds;
+    }
+
     public static CaptureResult Capture(
         int? displayIndex = null,
         bool allMonitors = false,
@@ -64,28 +140,18 @@ public static class ScreenCapture
         int? y = null,
         int? width = null,
         int? height = null,
-        int maxWidth = 0,
+        int maxWidth = 1280,
         string format = "jpeg",
-        int quality = 88,
+        int quality = 75,
         bool includeCursor = true,
-        string? savePath = null)
+        string? savePath = null,
+        CaptureRegion? region = null,
+        long? windowHandle = null)
     {
-        Rectangle bounds;
-        if (x.HasValue && y.HasValue && width.HasValue && height.HasValue)
+        Rectangle bounds = ResolveBounds(displayIndex, allMonitors, x, y, width, height, region, windowHandle);
+        if (bounds.Width <= 0 || bounds.Height <= 0)
         {
-            bounds = new Rectangle(x.Value, y.Value, Math.Max(1, width.Value), Math.Max(1, height.Value));
-        }
-        else if (allMonitors)
-        {
-            bounds = SystemInformation.VirtualScreen;
-        }
-        else
-        {
-            var screens = Screen.AllScreens;
-            Screen target = displayIndex.HasValue && displayIndex.Value >= 0 && displayIndex.Value < screens.Length
-                ? screens[displayIndex.Value]
-                : (Screen.PrimaryScreen ?? screens[0]);
-            bounds = target.Bounds;
+            throw new ArgumentException($"无效的截屏区域: {bounds.Width}x{bounds.Height}");
         }
 
         NativeInput.GetCursorPos(out var cursorPt);
@@ -93,7 +159,17 @@ public static class ScreenCapture
         using var rawBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(rawBmp))
         {
-            g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+            try
+            {
+                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+            }
+            catch (Win32Exception ex)
+            {
+                throw new SnapshotException(
+                    SnapshotErrorCodes.DesktopUnavailable,
+                    $"{SnapshotErrorCodes.DesktopUnavailable}: 无法采集屏幕画面（可能处于锁屏或 UAC 安全桌面）: {ex.Message}",
+                    windowHandle);
+            }
 
             if (includeCursor && bounds.Contains(cursorPt.X, cursorPt.Y))
             {

@@ -61,6 +61,76 @@ public static class WindowTools
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        out uint tokenInformation,
+        int tokenInformationLength,
+        out int returnLength);
+
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TOKEN_QUERY = 0x0008;
+    private const int TOKEN_ELEVATION = 20;
+
+    internal sealed record WindowElevationInfo(string ProcessName, bool? IsElevated);
+
+    public static long GetForegroundWindowHandle() => GetForegroundWindow().ToInt64();
+
+    internal static WindowElevationInfo GetWindowElevationInfo(long hwnd)
+    {
+        IntPtr ptr = new(hwnd);
+        GetWindowThreadProcessId(ptr, out uint pid);
+
+        string processName = string.Empty;
+        if (pid != 0)
+        {
+            try { processName = Process.GetProcessById((int)pid).ProcessName; } catch { }
+        }
+
+        bool? elevated = pid != 0 ? TryIsProcessElevated(pid) : null;
+        return new WindowElevationInfo(processName, elevated);
+    }
+
+    internal static bool? IsCurrentProcessElevated() => TryIsProcessElevated((uint)Environment.ProcessId);
+
+    private static bool? TryIsProcessElevated(uint pid)
+    {
+        IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (process == IntPtr.Zero) return null;
+
+        try
+        {
+            if (!OpenProcessToken(process, TOKEN_QUERY, out IntPtr token)) return null;
+            try
+            {
+                if (!GetTokenInformation(token, TOKEN_ELEVATION, out uint isElevated, sizeof(uint), out _))
+                {
+                    return null;
+                }
+
+                return isElevated != 0;
+            }
+            finally
+            {
+                CloseHandle(token);
+            }
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
+    }
+
     public sealed record WindowItem(
         long Hwnd,
         string Title,

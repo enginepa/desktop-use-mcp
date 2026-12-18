@@ -2,22 +2,26 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-原生、零第三方依赖的 **Windows 桌面 Computer Use MCP Server**（基于 `.NET 8` + `PerMonitorV2` DPI 感知 + Win32 `SendInput` + Windows `UIAutomation`），通过标准 MCP Stdio（JSON-RPC 2.0）协议为 AI 客户端提供桌面视觉截屏、鼠键控制与窗口控件树读取能力。
+原生、零第三方依赖的 **Windows 桌面 Computer Use MCP Server**（基于 `.NET 8` + `PerMonitorV2` DPI 感知 + Win32 `SendInput` + Windows `UIAutomation` + 本地 WinRT OCR），通过标准 MCP Stdio（JSON-RPC 2.0）协议为 AI 客户端提供 **Text-First 三层桌面感知与执行能力**。
 
 ## 特性
 
-- **零外部依赖**：纯 .NET 8 Desktop Runtime 原生构建，无需 Python 环境或第三方驱动。
+- **Text-First 默认纯文本感知**：`get_screen_snapshot` 将目标窗口的 UIAutomation 控件树与本机 WinRT OCR 融合为紧凑的纯文本坐标表（含短 ID、中心坐标与边界），默认不消耗图像 Token；`take_screenshot` 仅作为按需局部视觉兜底。
+- **确定性元素执行**：基于快照短 ID（如 `1`、`O1`）的 `click_element` 与 `type_into_element`，执行前校验快照新鲜度、前台窗口与 UIPI 权限边界，支持可选自动置前重试。
+- **并发隔离与防卡键保护**：只读工具可并发执行；所有变更/输入工具通过 `InputGuard` 单实例信号量串行门控，组合键、拖拽与多步输入序列在 `finally` 中自动补发键鼠抬起事件，进程退出与 stdin EOF 时同样兜底释放。
 - **1:1 高 DPI 物理像素对齐**：启用 `PerMonitorV2`，彻底规避 125% / 150% 系统缩放导致的鼠标点击偏移问题。
-- **视觉 + 控件树双轨定位**：`take_screenshot` 返回桌面图像（可选绘制当前鼠标准星）；`get_ui_elements` 通过 Windows UI Automation 返回按钮、输入框的精确中心坐标。
 - **输入法无关文本注入**：`type_text` 使用 `KEYEVENTF_UNICODE` 直接发送 Unicode 字符（支持中文、英文、Emoji 与符号），不受当前输入法中英文状态干扰。
 - **多屏幕虚拟桌面支持**：自动适配扩展屏及负坐标屏幕布局。
 
-## 提供的工具（12 个）
+## 提供的工具（15 个）
 
 | 类别 | 工具名 | 说明 |
 | :--- | :--- | :--- |
-| 屏幕与截图 | `get_screen_info` | 获取所有显示器分辨率、物理像素边界、虚拟桌面尺寸与当前指针坐标 |
-| 屏幕与截图 | `take_screenshot` | 截取主屏、指定显示器、全部显示器或区域画面（支持 `jpeg`/`png` 与鼠标准星标记） |
+| 屏幕与感知 | `get_screen_info` | 获取所有显示器分辨率、物理像素边界、虚拟桌面尺寸与当前指针坐标 |
+| 屏幕与感知 | `get_screen_snapshot` | **默认感知入口**：采集 UIA 控件树并按需融合 OCR，返回紧凑纯文本坐标表与 `snapshotId` |
+| 屏幕与感知 | `take_screenshot` | 按需局部视觉兜底：截取主屏、指定显示器、全部显示器、指定窗口或 `region` 区域画面 |
+| 元素快捷执行 | `click_element` | 点击快照短 ID 元素中心点，支持 `left`/`right`/`middle`、`doubleClick` 与 `autoRefocus` |
+| 元素快捷执行 | `type_into_element` | 向快照短 ID 元素输入文本，支持 `clearFirst`、`submit` 与 `autoRefocus` |
 | 鼠标控制 | `mouse_move` | 移动鼠标至指定物理屏幕像素坐标 `(x, y)` |
 | 鼠标控制 | `mouse_click` | 在 `(x, y)` 执行左/右/中键单击、双击或三击 |
 | 鼠标控制 | `mouse_drag` | 从起点平滑拖拽至终点 |
@@ -29,9 +33,15 @@
 | 窗口与 UIA | `get_ui_elements` | 遍历目标窗口 UI Automation 控件树并返回各元素中心点击坐标 |
 | 节拍控制 | `wait_ms` | 暂停指定毫秒数（`10`–`30000` ms） |
 
+### 关键参数说明
+
+- **`get_screen_snapshot`**：`windowHandle`（十进制或 `0x` 十六进制，省略取当前前台窗口）、`windowTitle`、`maxElements`（默认 `300`，`1`–`2000`）、`maxDepth`（默认 `15`，`1`–`25`）、`timeoutMs`（默认 `2500`，`200`–`10000`）、`ocrMode`（`auto` / `force` / `off`，默认 `auto`）、`minUiaNodes`（默认 `8`）、`diffFromLast`（默认 `false`，输出 `ADDED`/`REMOVED`/`CHANGED` 增量差异）。
+- **`take_screenshot`**：旧参数完全兼容；新增 `region`（`{x, y, width, height}` 物理像素裁剪）、`windowHandle`（仅截取指定窗口区域）；`maxWidth` 默认 `1280`（等比缩放至宽度上限，`0` 保持原生像素）；`format` 为 `jpeg` / `png`（默认 `jpeg`）；`quality` 默认 `75`（`30`–`100`）。
+- **`click_element` / `type_into_element`**：`elementId`（必填，如 `"1"` 或 `"O1"`）、`snapshotId`（可选，不匹配返回 `ERR_STALE_SNAPSHOT`）、`autoRefocus`（默认 `false`，前台窗口变化时尝试置前一次并复核）；`click_element` 另支持 `button` 与 `doubleClick`，`type_into_element` 另支持 `text`、`clearFirst`、`submit`。
+
 ## 环境要求与构建
 
-- Windows 10 / Windows 11 (x64)
+- Windows 10 2004 (19041) / Windows 11 (x64)
 - [.NET 8 SDK](https://dotnet.microsoft.com/)（运行仅需 .NET 8 Windows Desktop Runtime）
 
 ```powershell
@@ -41,7 +51,7 @@ dotnet build DesktopUseMcp.sln -c Release
 dotnet test DesktopUseMcp.sln -c Release
 ```
 
-构建产物位于 `src/DesktopUseMcp/bin/Release/net8.0-windows/`，也可直接发布为单目录便携版：
+构建产物位于 `src/DesktopUseMcp/bin/Release/net8.0-windows10.0.19041.0/`，也可直接发布为单目录便携版：
 
 ```powershell
 dotnet publish src/DesktopUseMcp/DesktopUseMcp.csproj -c Release -o ./dist
@@ -62,10 +72,12 @@ dotnet publish src/DesktopUseMcp/DesktopUseMcp.csproj -c Release -o ./dist
 }
 ```
 
-## 安全与权限说明
+## 安全、权限与结构化错误码
 
-- **UIPI 权限边界**：以普通用户权限启动时，仅可操作非管理员权限的桌面窗口；受 Windows UIPI 安全机制保护，普通进程无法向以管理员权限运行的窗口发送模拟点击或按键。
-- **锁屏/安全桌面**：在系统锁屏或 UAC 安全桌面下，图形采集与输入注入会被操作系统拒绝。
+- **UIPI 权限边界**：以普通用户权限启动时，仅可操作非管理员权限的桌面窗口；访问高权限窗口会返回 `ERR_ELEVATED_WINDOW`（附带 `hwnd` 与 `processName`）。
+- **锁屏/安全桌面**：在系统锁屏或 UAC 安全桌面下，图形采集与输入注入会被操作系统拒绝，立即返回 `ERR_DESKTOP_UNAVAILABLE`。
+- **快照状态机**：快照 ID 过期返回 `ERR_STALE_SNAPSHOT`，元素不存在返回 `ERR_ELEMENT_NOT_FOUND`，执行前前台窗口变化且未成功置前返回 `ERR_FOCUS_CHANGED`；均应重新调用 `get_screen_snapshot`。
+- **OCR 降级**：系统缺失 OCR 语言包时自动降级为纯 UIA 输出，并在快照头标注 `ocrStatus=unavailable_no_language_pack`。
 
 ## 作者与许可证
 
