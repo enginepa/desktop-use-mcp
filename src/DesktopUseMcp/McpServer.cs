@@ -23,6 +23,7 @@ public sealed class McpServer
         "get_screen_info",
         "take_screenshot",
         "get_screen_snapshot",
+        "find_icon",
         "list_windows",
         "get_ui_elements",
     };
@@ -52,11 +53,13 @@ public sealed class McpServer
     private readonly Func<long> _getForegroundWindow;
     private readonly Action<int, int, string, int> _clickMouse;
     private readonly Action<string, int> _typeText;
+    private readonly Action<string, string, int, int> _typeTextWithMode;
     private readonly Action<IReadOnlyList<string>> _pressHotkey;
     private readonly Func<long, object> _focusWindow;
     private readonly Action<int> _sleepMs;
     private readonly Func<long, WindowTools.WindowElevationInfo> _elevationProbe;
     private readonly Func<bool?> _currentElevationProbe;
+    private readonly Func<int, int, int, IconMatcher.GrayImage> _capturePatch;
 
     public McpServer()
         : this(new SnapshotEngine())
@@ -72,17 +75,31 @@ public sealed class McpServer
         Func<long, object>? focusWindow = null,
         Action<int>? sleepMs = null,
         Func<long, WindowTools.WindowElevationInfo>? elevationProbe = null,
-        Func<bool?>? currentElevationProbe = null)
+        Func<bool?>? currentElevationProbe = null,
+        Func<int, int, int, IconMatcher.GrayImage>? capturePatch = null,
+        Action<string, string, int, int>? typeTextWithMode = null)
     {
         _snapshotEngine = snapshotEngine ?? throw new ArgumentNullException(nameof(snapshotEngine));
         _getForegroundWindow = getForegroundWindow ?? WindowTools.GetForegroundWindowHandle;
         _clickMouse = clickMouse ?? ((x, y, button, clicks) => NativeInput.ClickMouse(x, y, button, clicks));
         _typeText = typeText ?? ((text, delayMs) => NativeInput.TypeUnicodeText(text, delayMs));
+        _typeTextWithMode = typeTextWithMode ?? ((text, mode, delayMs, settleMs) =>
+        {
+            if (typeText is not null && string.Equals(NativeInput.NormalizeTypeMode(mode), "unicode", StringComparison.Ordinal))
+            {
+                typeText(text, delayMs);
+            }
+            else
+            {
+                NativeInput.TypeText(text, mode, delayMs, settleMs);
+            }
+        });
         _pressHotkey = pressHotkey ?? (keys => NativeInput.PressHotkey(keys));
         _focusWindow = focusWindow ?? (hwnd => WindowTools.FocusWindow(hwnd: hwnd));
         _sleepMs = sleepMs ?? Thread.Sleep;
         _elevationProbe = elevationProbe ?? WindowTools.GetWindowElevationInfo;
         _currentElevationProbe = currentElevationProbe ?? WindowTools.IsCurrentProcessElevated;
+        _capturePatch = capturePatch ?? IconMatcher.CapturePatchGrayscale;
     }
 
     public static bool IsReadOnlyTool(string name) => ReadOnlyTools.Contains(name);
@@ -106,7 +123,7 @@ public sealed class McpServer
                 {
                     protocolVersion = ver,
                     capabilities = new { tools = new { } },
-                    serverInfo = new { name = "desktop-use", version = "1.0.0" },
+                    serverInfo = new { name = "desktop-use", version = "1.1.0" },
                 }) : null;
             }
 
@@ -165,6 +182,7 @@ public sealed class McpServer
                 "get_screen_info" => TextResult(ScreenCapture.GetScreenInfo()),
                 "get_screen_snapshot" => HandleScreenSnapshot(args),
                 "take_screenshot" => HandleScreenshot(args),
+                "find_icon" => HandleFindIcon(args),
                 "mouse_move" => HandleMouseMove(args),
                 "mouse_click" => HandleMouseClick(args),
                 "mouse_drag" => HandleMouseDrag(args),
@@ -290,6 +308,72 @@ public sealed class McpServer
         };
     }
 
+    private static object HandleFindIcon(JsonObject args)
+    {
+        ScreenCapture.CaptureRegion? region = null;
+        if (args["region"] is JsonObject regionObj)
+        {
+            int rx = RequireInt(regionObj, "x");
+            int ry = RequireInt(regionObj, "y");
+            int rw = RequireInt(regionObj, "width");
+            int rh = RequireInt(regionObj, "height");
+            if (rw <= 0 || rh <= 0)
+            {
+                throw new ArgumentException("region.width 与 region.height 必须大于 0");
+            }
+            region = new ScreenCapture.CaptureRegion(rx, ry, rw, rh);
+        }
+        else if (args["region"] is not null)
+        {
+            throw new ArgumentException("region 必须是包含 x/y/width/height 的对象");
+        }
+
+        string? iconName = GetString(args, "iconName");
+        string? templatePath = GetString(args, "templatePath");
+        int? displayIndex = GetIntNullable(args, "displayIndex");
+        long? windowHandle = GetWindowHandleNullable(args, "windowHandle");
+        double threshold = GetDouble(args, "threshold", 0.68);
+        int maxResults = GetInt(args, "maxResults", 5);
+        IReadOnlyList<double>? scales = GetDoubleList(args, "scales");
+        bool? allowInverted = GetBoolNullable(args, "allowInverted");
+
+        var res = IconMatcher.FindIcon(
+            iconName: iconName,
+            templatePath: templatePath,
+            displayIndex: displayIndex,
+            region: region,
+            windowHandle: windowHandle,
+            threshold: threshold,
+            maxResults: maxResults,
+            scales: scales,
+            allowInverted: allowInverted);
+
+        return TextResult(new
+        {
+            source = res.Source,
+            searchedBounds = new
+            {
+                x = res.OriginX,
+                y = res.OriginY,
+                width = res.SearchWidth,
+                height = res.SearchHeight,
+            },
+            elapsedMs = res.ElapsedMs,
+            matchCount = res.Matches.Count,
+            matches = res.Matches.Select(m => new
+            {
+                x = m.X,
+                y = m.Y,
+                width = m.Width,
+                height = m.Height,
+                centerX = m.CenterX,
+                centerY = m.CenterY,
+                score = m.Score,
+                scale = m.Scale,
+            }).ToList(),
+        });
+    }
+
     private object HandleClickElement(JsonObject args)
     {
         string elementId = RequireElementId(args);
@@ -297,6 +381,9 @@ public sealed class McpServer
         string button = NormalizeButton(GetString(args, "button") ?? "left");
         bool doubleClick = GetBool(args, "doubleClick", false);
         bool autoRefocus = GetBool(args, "autoRefocus", false);
+        bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
+        int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
+        int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
 
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
@@ -306,6 +393,10 @@ public sealed class McpServer
             EnsureInputAllowed(session);
             EnsureTargetFocused(session, autoRefocus);
 
+            IconMatcher.GrayImage? beforePatch = verifyVisualChange
+                ? _capturePatch(element.CenterX, element.CenterY, verifyRadius)
+                : null;
+
             try
             {
                 _clickMouse(element.CenterX, element.CenterY, button, doubleClick ? 2 : 1);
@@ -313,6 +404,22 @@ public sealed class McpServer
             finally
             {
                 InputGuard.ReleaseAllHeldInputs();
+            }
+
+            object? visualCheck = null;
+            if (verifyVisualChange && beforePatch is not null)
+            {
+                _sleepMs(verifyDelayMs);
+                IconMatcher.GrayImage afterPatch = _capturePatch(element.CenterX, element.CenterY, verifyRadius);
+                IconMatcher.VisualDiffResult diff = IconMatcher.ComputeVisualDiff(beforePatch, afterPatch);
+                visualCheck = new
+                {
+                    changed = diff.Changed,
+                    changedRatio = diff.ChangedRatio,
+                    meanAbsDiff = diff.MeanAbsDiff,
+                    radius = verifyRadius,
+                    delayMs = verifyDelayMs,
+                };
             }
 
             return TextResult(new
@@ -328,6 +435,7 @@ public sealed class McpServer
                 },
                 role = element.Role,
                 name = element.Name,
+                visualCheck,
             });
         });
     }
@@ -341,6 +449,8 @@ public sealed class McpServer
         bool clearFirst = GetBool(args, "clearFirst", false);
         bool submit = GetBool(args, "submit", false);
         bool autoRefocus = GetBool(args, "autoRefocus", false);
+        string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
+        int settleMs = GetInt(args, "settleMs", 60);
 
         SnapshotElement element = _snapshotEngine.ResolveElement(elementId, snapshotId);
         SnapshotSession session = RequireSession();
@@ -363,7 +473,7 @@ public sealed class McpServer
 
                 if (text.Length > 0)
                 {
-                    _typeText(text, 4);
+                    _typeTextWithMode(text, mode, 4, settleMs);
                 }
 
                 if (submit)
@@ -383,6 +493,7 @@ public sealed class McpServer
                     elementId = element.Id,
                     snapshotId = session.SnapshotId,
                     textLength = text.Length,
+                    mode,
                     clearFirst,
                     submit,
                 },
@@ -511,14 +622,39 @@ public sealed class McpServer
         return TextResult(new { movedTo = new { x, y } });
     }
 
-    private static object HandleMouseClick(JsonObject args)
+    private object HandleMouseClick(JsonObject args)
     {
         int x = RequireInt(args, "x");
         int y = RequireInt(args, "y");
         string button = GetString(args, "button") ?? "left";
         int clicks = GetInt(args, "clicks", 1);
-        NativeInput.ClickMouse(x, y, button, clicks);
-        return TextResult(new { clicked = new { x, y, button, clicks } });
+        bool verifyVisualChange = GetBool(args, "verifyVisualChange", false);
+        int verifyDelayMs = Math.Clamp(GetInt(args, "verifyDelayMs", 180), 30, 2000);
+        int verifyRadius = Math.Clamp(GetInt(args, "verifyRadius", 64), 16, 256);
+
+        IconMatcher.GrayImage? beforePatch = verifyVisualChange
+            ? _capturePatch(x, y, verifyRadius)
+            : null;
+
+        _clickMouse(x, y, button, clicks);
+
+        object? visualCheck = null;
+        if (verifyVisualChange && beforePatch is not null)
+        {
+            _sleepMs(verifyDelayMs);
+            IconMatcher.GrayImage afterPatch = _capturePatch(x, y, verifyRadius);
+            IconMatcher.VisualDiffResult diff = IconMatcher.ComputeVisualDiff(beforePatch, afterPatch);
+            visualCheck = new
+            {
+                changed = diff.Changed,
+                changedRatio = diff.ChangedRatio,
+                meanAbsDiff = diff.MeanAbsDiff,
+                radius = verifyRadius,
+                delayMs = verifyDelayMs,
+            };
+        }
+
+        return TextResult(new { clicked = new { x, y, button, clicks }, visualCheck });
     }
 
     private static object HandleMouseDrag(JsonObject args)
@@ -543,12 +679,14 @@ public sealed class McpServer
         return TextResult(new { scrolled = new { x, y, deltaY, deltaX } });
     }
 
-    private static object HandleTypeText(JsonObject args)
+    private object HandleTypeText(JsonObject args)
     {
         string text = args["text"]?.GetValue<string>() ?? throw new ArgumentException("缺少 text 参数");
         int delayMs = GetInt(args, "delayMs", 4);
-        NativeInput.TypeUnicodeText(text, delayMs);
-        return TextResult(new { typedLength = text.Length });
+        string mode = NativeInput.NormalizeTypeMode(GetString(args, "mode") ?? "unicode");
+        int settleMs = GetInt(args, "settleMs", 60);
+        _typeTextWithMode(text, mode, delayMs, settleMs);
+        return TextResult(new { typedLength = text.Length, mode });
     }
 
     private static object HandleKeyPress(JsonObject args)
@@ -568,8 +706,9 @@ public sealed class McpServer
             keys.AddRange(single.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         }
 
-        NativeInput.PressHotkey(keys);
-        return TextResult(new { pressed = keys });
+        bool useScancode = GetBool(args, "useScancode", false);
+        NativeInput.PressHotkey(keys, useScancode);
+        return TextResult(new { pressed = keys, useScancode });
     }
 
     private static object HandleWait(JsonObject args)
@@ -685,6 +824,28 @@ public sealed class McpServer
         try { return args[key] is null ? def : args[key]!.GetValue<bool>(); } catch { return def; }
     }
 
+    private static bool? GetBoolNullable(JsonObject args, string key)
+    {
+        try { return args[key] is null ? null : args[key]!.GetValue<bool>(); } catch { return null; }
+    }
+
+    private static double GetDouble(JsonObject args, string key, double def)
+    {
+        try { return args[key] is null ? def : args[key]!.GetValue<double>(); } catch { return def; }
+    }
+
+    private static IReadOnlyList<double>? GetDoubleList(JsonObject args, string key)
+    {
+        if (args[key] is not JsonArray arr || arr.Count == 0) return null;
+        var list = new List<double>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (item is null) continue;
+            try { list.Add(item.GetValue<double>()); } catch { }
+        }
+        return list.Count > 0 ? list : null;
+    }
+
     private static string? GetString(JsonObject args, string key)
     {
         try { return args[key]?.GetValue<string>(); } catch { return null; }
@@ -757,6 +918,39 @@ public sealed class McpServer
         },
         new
         {
+            name = "find_icon",
+            description = "轻量多尺度灰度图标模板匹配（纯 C# 零第三方依赖，支持明暗主题自动反色）：用于定位无 UIA/无文字的通用系统图标（win_start/close/maximize/minimize/search/chevron_down/chevron_up/menu）或自定义模板图。",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    iconName = new { type = "string", @enum = IconMatcher.BuiltInIcons, description = "内置通用图标名称（与 templatePath 二选一）。" },
+                    templatePath = new { type = "string", description = "自定义模板图像文件路径（PNG/JPEG/BMP，与 iconName 二选一）。" },
+                    displayIndex = new { type = "integer", description = "可选搜索显示器索引（默认主屏）。" },
+                    windowHandle = new { type = new[] { "integer", "string" }, description = "可选：仅在指定窗口区域内匹配。" },
+                    region = new
+                    {
+                        type = "object",
+                        description = "可选搜索 ROI 物理像素区域 {x, y, width, height}（缩小 ROI 可显著提速并降低误匹配）。",
+                        properties = new
+                        {
+                            x = new { type = "integer" },
+                            y = new { type = "integer" },
+                            width = new { type = "integer" },
+                            height = new { type = "integer" }
+                        },
+                        required = new[] { "x", "y", "width", "height" }
+                    },
+                    threshold = new { type = "number", @default = 0.68, description = "相似度阈值 0.30-0.99（默认 0.68）。" },
+                    maxResults = new { type = "integer", @default = 5, description = "最多返回匹配数 1-20（默认 5）。" },
+                    scales = new { type = "array", items = new { type = "number" }, description = "可选多尺度比例数组（默认 [0.8, 1.0, 1.25]）。" },
+                    allowInverted = new { type = "boolean", description = "是否允许明暗反色匹配（内置图标默认 true，自定义模板默认 false）。" }
+                }
+            }
+        },
+        new
+        {
             name = "mouse_move",
             description = "将鼠标移动到指定的物理屏幕像素坐标 (x, y)。",
             inputSchema = new
@@ -773,7 +967,7 @@ public sealed class McpServer
         new
         {
             name = "mouse_click",
-            description = "在指定物理屏幕像素坐标 (x, y) 执行鼠标点击（支持 left/right/middle 与单击/双击）。",
+            description = "在指定物理屏幕像素坐标 (x, y) 执行鼠标点击（支持 left/right/middle、单击/双击与可选点击前后画面变化校验）。",
             inputSchema = new
             {
                 type = "object",
@@ -783,7 +977,10 @@ public sealed class McpServer
                     x = new { type = "integer" },
                     y = new { type = "integer" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" } },
-                    clicks = new { type = "integer", description = "点击次数 1-3（默认 1，双击填 2）。" }
+                    clicks = new { type = "integer", description = "点击次数 1-3（默认 1，双击填 2）。" },
+                    verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
+                    verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
+                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" }
                 }
             }
         },
@@ -825,7 +1022,7 @@ public sealed class McpServer
         new
         {
             name = "type_text",
-            description = "通过 Unicode SendInput 输入文本（支持中英文与符号，不受当前输入法中英文状态影响）。",
+            description = "输入文本：默认 unicode（本地中英文不受输入法影响）；支持 scancode（硬件扫描码，适合远控/游戏输入英文与符号）与 clipboard（备份原剪贴板→粘贴→还原，适合远控输入中文）。",
             inputSchema = new
             {
                 type = "object",
@@ -833,28 +1030,31 @@ public sealed class McpServer
                 properties = new
                 {
                     text = new { type = "string" },
-                    delayMs = new { type = "integer" }
+                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
+                    delayMs = new { type = "integer", description = "逐字符输入间隔毫秒数（默认 4；scancode 最小 6）。" },
+                    settleMs = new { type = "integer", @default = 60, description = "clipboard 模式写入剪贴板后等待同步的毫秒数 20-500（默认 60）。" }
                 }
             }
         },
         new
         {
             name = "key_press",
-            description = "发送单个按键或组合热键（例如 key='ctrl+c' 或 keys=['alt','tab']、'enter'、'esc'、'win+r'）。",
+            description = "发送单个按键或组合热键（例如 key='ctrl+c' 或 keys=['alt','tab']、'enter'、'esc'、'win+r'），支持可选硬件扫描码模式。",
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
                     key = new { type = "string", description = "单键或用 + 连接的组合键，如 'ctrl+s'、'enter'。" },
-                    keys = new { type = "array", items = new { type = "string" }, description = "按键数组，如 ['ctrl','shift','esc']。" }
+                    keys = new { type = "array", items = new { type = "string" }, description = "按键数组，如 ['ctrl','shift','esc']。" },
+                    useScancode = new { type = "boolean", @default = false, description = "为 true 时使用纯 KEYEVENTF_SCANCODE 硬件扫描码发送（适合远控与游戏窗口）。" }
                 }
             }
         },
         new
         {
             name = "click_element",
-            description = "点击最近一次 get_screen_snapshot 返回的短 ID 元素中心点（支持 left/right/middle、双击、前台变化时自动置前重试）。",
+            description = "点击最近一次 get_screen_snapshot 返回的短 ID 元素中心点（支持 left/right/middle、双击、前台变化时自动置前重试与可选点击后画面变化校验）。",
             inputSchema = new
             {
                 type = "object",
@@ -865,14 +1065,17 @@ public sealed class McpServer
                     snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
                     button = new { type = "string", @enum = new[] { "left", "right", "middle" }, @default = "left" },
                     doubleClick = new { type = "boolean", @default = false },
-                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" }
+                    autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" },
+                    verifyVisualChange = new { type = "boolean", @default = false, description = "为 true 时检测点击前后目标周围区域的像素变化，防止点空无响应。" },
+                    verifyDelayMs = new { type = "integer", @default = 180, description = "视觉变化校验等待毫秒数 30-2000（默认 180）。" },
+                    verifyRadius = new { type = "integer", @default = 64, description = "视觉变化校验采样半径 16-256 像素（默认 64）。" }
                 }
             }
         },
         new
         {
             name = "type_into_element",
-            description = "向最近一次 get_screen_snapshot 返回的短 ID 元素输入文本（可选清空、提交与前台变化自动置前重试）。",
+            description = "向最近一次 get_screen_snapshot 返回的短 ID 元素输入文本（支持 unicode/scancode/clipboard 模式、清空、提交与前台变化自动置前重试）。",
             inputSchema = new
             {
                 type = "object",
@@ -882,6 +1085,8 @@ public sealed class McpServer
                     elementId = new { type = "string", description = "快照中的元素短 ID（如 '1' 或 'O1'）。" },
                     snapshotId = new { type = "string", description = "可选快照 ID；不匹配当前会话时返回 ERR_STALE_SNAPSHOT。" },
                     text = new { type = "string" },
+                    mode = new { type = "string", @enum = new[] { "unicode", "scancode", "clipboard" }, @default = "unicode", description = "输入模式：unicode（默认）、scancode（远控/游戏英文）、clipboard（远控中文粘贴）。" },
+                    settleMs = new { type = "integer", @default = 60, description = "clipboard 模式写入剪贴板后等待同步的毫秒数 20-500（默认 60）。" },
                     clearFirst = new { type = "boolean", @default = false, description = "为 true 时先发送 Ctrl+A 与 BackSpace。" },
                     submit = new { type = "boolean", @default = false, description = "为 true 时末尾发送 Enter。" },
                     autoRefocus = new { type = "boolean", @default = false, description = "前台窗口变化时自动尝试置前一次并复核。" }

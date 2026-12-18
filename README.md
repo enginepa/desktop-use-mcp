@@ -10,24 +10,26 @@
 - **确定性元素执行**：基于快照短 ID（如 `1`、`O1`）的 `click_element` 与 `type_into_element`，执行前校验快照新鲜度、前台窗口与 UIPI 权限边界，支持可选自动置前重试。
 - **并发隔离与防卡键保护**：只读工具可并发执行；所有变更/输入工具通过 `InputGuard` 单实例信号量串行门控，组合键、拖拽与多步输入序列在 `finally` 中自动补发键鼠抬起事件，进程退出与 stdin EOF 时同样兜底释放。
 - **1:1 高 DPI 物理像素对齐**：启用 `PerMonitorV2`，彻底规避 125% / 150% 系统缩放导致的鼠标点击偏移问题。
-- **输入法无关文本注入**：`type_text` 使用 `KEYEVENTF_UNICODE` 直接发送 Unicode 字符（支持中文、英文、Emoji 与符号），不受当前输入法中英文状态干扰。
+- **输入法无关与远控兼容输入**：`type_text` / `type_into_element` 支持 `unicode`（默认，本地不受输入法影响）、`scancode`（硬件扫描码，透传远控与游戏窗口）与 `clipboard`（自动备份原剪贴板→粘贴→还原，用于远控输入中文）；`key_press` 支持硬件扫描码模式。
+- **轻量多尺度图标匹配与点击防呆**：内置 `find_icon`（纯 C# 灰度多尺度 NCC，支持明暗主题自动反色，内置 Win11 开始/搜索/窗口控制图标并支持自定义模板图），`mouse_click` / `click_element` 支持 `verifyVisualChange` 像素帧差校验以防止点空。
 - **多屏幕虚拟桌面支持**：自动适配扩展屏及负坐标屏幕布局。
 
-## 提供的工具（15 个）
+## 提供的工具（16 个）
 
 | 类别 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | 屏幕与感知 | `get_screen_info` | 获取所有显示器分辨率、物理像素边界、虚拟桌面尺寸与当前指针坐标 |
 | 屏幕与感知 | `get_screen_snapshot` | **默认感知入口**：采集 UIA 控件树并按需融合 OCR，返回紧凑纯文本坐标表与 `snapshotId` |
 | 屏幕与感知 | `take_screenshot` | 按需局部视觉兜底：截取主屏、指定显示器、全部显示器、指定窗口或 `region` 区域画面 |
-| 元素快捷执行 | `click_element` | 点击快照短 ID 元素中心点，支持 `left`/`right`/`middle`、`doubleClick` 与 `autoRefocus` |
-| 元素快捷执行 | `type_into_element` | 向快照短 ID 元素输入文本，支持 `clearFirst`、`submit` 与 `autoRefocus` |
+| 屏幕与感知 | `find_icon` | 轻量多尺度灰度图标模板匹配（内置通用系统图标或自定义模板图，支持 ROI 与明暗反色） |
+| 元素快捷执行 | `click_element` | 点击快照短 ID 元素中心点，支持 `left`/`right`/`middle`、`doubleClick`、`autoRefocus` 与 `verifyVisualChange` |
+| 元素快捷执行 | `type_into_element` | 向快照短 ID 元素输入文本，支持 `mode`（`unicode`/`scancode`/`clipboard`）、`clearFirst`、`submit` 与 `autoRefocus` |
 | 鼠标控制 | `mouse_move` | 移动鼠标至指定物理屏幕像素坐标 `(x, y)` |
-| 鼠标控制 | `mouse_click` | 在 `(x, y)` 执行左/右/中键单击、双击或三击 |
+| 鼠标控制 | `mouse_click` | 在 `(x, y)` 执行左/右/中键单击、双击或三击，支持可选 `verifyVisualChange` 画面变化校验 |
 | 鼠标控制 | `mouse_drag` | 从起点平滑拖拽至终点 |
 | 鼠标控制 | `mouse_scroll` | 垂直或水平滚轮滚动 |
-| 键盘输入 | `type_text` | 通过 Unicode `SendInput` 输入任意文本 |
-| 键盘输入 | `key_press` | 发送单键或组合热键（如 `ctrl+c`、`alt+tab`、`win+r`） |
+| 键盘输入 | `type_text` | 输入文本，支持 `unicode`（默认）、`scancode`（远控/游戏英文）与 `clipboard`（远控中文粘贴） |
+| 键盘输入 | `key_press` | 发送单键或组合热键（如 `ctrl+c`、`alt+tab`、`win+r`），支持可选 `useScancode` 硬件扫描码 |
 | 窗口与 UIA | `list_windows` | 列出所有可见顶层窗口的 HWND、标题、进程名与边界坐标 |
 | 窗口与 UIA | `focus_window` | 恢复最小化窗口并置前激活 |
 | 窗口与 UIA | `get_ui_elements` | 遍历目标窗口 UI Automation 控件树并返回各元素中心点击坐标 |

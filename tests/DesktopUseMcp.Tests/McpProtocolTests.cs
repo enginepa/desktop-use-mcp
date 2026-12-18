@@ -50,7 +50,7 @@ public class McpProtocolTests
     }
 
     [Fact]
-    public void ToolsList_ReturnsAll15Tools()
+    public void ToolsList_ReturnsAll16Tools()
     {
         var server = new McpServer();
         var req = JsonNode.Parse("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""")!.AsObject();
@@ -58,11 +58,11 @@ public class McpProtocolTests
         var resp = server.HandleMessage(req)!;
         var tools = resp["result"]!["tools"]!.AsArray();
 
-        Assert.Equal(15, tools.Count);
+        Assert.Equal(16, tools.Count);
         var names = tools.Select(t => t!["name"]!.GetValue<string>()).ToHashSet();
         foreach (string expected in new[]
                  {
-                     "get_screen_info", "get_screen_snapshot", "take_screenshot",
+                     "get_screen_info", "get_screen_snapshot", "take_screenshot", "find_icon",
                      "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
                      "type_text", "key_press", "click_element", "type_into_element",
                      "list_windows", "focus_window", "get_ui_elements", "wait_ms",
@@ -71,7 +71,7 @@ public class McpProtocolTests
             Assert.Contains(expected, names);
         }
 
-        Assert.Equal(15, names.Count);
+        Assert.Equal(16, names.Count);
     }
 
     [Fact]

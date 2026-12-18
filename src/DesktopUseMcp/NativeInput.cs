@@ -25,6 +25,8 @@ public static class NativeInput
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const uint KEYEVENTF_SCANCODE = 0x0008;
+    private const uint MAPVK_VK_TO_VSC = 0;
 
     private const int SM_XVIRTUALSCREEN = 76;
     private const int SM_YVIRTUALSCREEN = 77;
@@ -76,6 +78,11 @@ public static class NativeInput
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
+    internal static ushort VkToScanCode(ushort vk) => (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+
     internal static void SendKeyUp(ushort vk, bool extended)
     {
         var input = new INPUT
@@ -86,6 +93,7 @@ public static class NativeInput
                 ki = new KEYBDINPUT
                 {
                     wVk = vk,
+                    wScan = VkToScanCode(vk),
                     dwFlags = KEYEVENTF_KEYUP | (extended ? KEYEVENTF_EXTENDEDKEY : 0),
                 }
             }
@@ -342,7 +350,242 @@ public static class NativeInput
         });
     }
 
-    public static void PressHotkey(IReadOnlyList<string> keys)
+    public static void TypeText(string text, string mode = "unicode", int delayMs = 4, int settleMs = 60)
+    {
+        string normalized = NormalizeTypeMode(mode);
+        switch (normalized)
+        {
+            case "scancode":
+                TypeScancodeText(text, Math.Max(delayMs, 6));
+                break;
+            case "clipboard":
+                PasteTextViaClipboard(text, settleMs);
+                break;
+            default:
+                TypeUnicodeText(text, delayMs);
+                break;
+        }
+    }
+
+    internal static string NormalizeTypeMode(string? mode) =>
+        (mode ?? "unicode").Trim().ToLowerInvariant() switch
+        {
+            "" or "unicode" => "unicode",
+            "scancode" or "scan" or "vk" => "scancode",
+            "clipboard" or "paste" => "clipboard",
+            _ => throw new ArgumentException($"不支持的输入模式: {mode}（可选: unicode, scancode, clipboard）"),
+        };
+
+    public static void TypeScancodeText(string text, int delayMs = 8)
+    {
+        InputGuard.RunSerialized(() =>
+        {
+            try
+            {
+                for (int i = 0; i < text.Length; i++)
+                {
+                    char ch = text[i];
+                    if (ch == '\r') continue;
+
+                    if (TryMapAsciiToKeyStroke(ch, out ushort vk, out bool shift))
+                    {
+                        SendScanKeyStroke(vk, shift);
+                    }
+                    else
+                    {
+                        // Non-ASCII fallback to Unicode SendInput
+                        var inputs = new INPUT[]
+                        {
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE } } },
+                            new() { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
+                        };
+                        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                    }
+
+                    if (delayMs > 0) Thread.Sleep(delayMs);
+                }
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+            }
+        });
+    }
+
+    public static void PasteTextViaClipboard(string text, int settleMs = 60)
+    {
+        int clampedSettle = Math.Clamp(settleMs, 20, 500);
+        InputGuard.RunSerialized(() =>
+        {
+            string? backup = null;
+            bool hadText = false;
+            try
+            {
+                RunOnStaThread(() =>
+                {
+                    if (System.Windows.Forms.Clipboard.ContainsText())
+                    {
+                        hadText = true;
+                        backup = System.Windows.Forms.Clipboard.GetText();
+                    }
+                    SetClipboardTextWithRetry(text);
+                });
+
+                Thread.Sleep(clampedSettle);
+                PressHotkeyCore([MapKey("ctrl"), MapKey("v")], useScancode: false);
+                Thread.Sleep(80);
+            }
+            finally
+            {
+                InputGuard.ReleaseAllHeldInputs();
+                if (hadText && backup is not null)
+                {
+                    try
+                    {
+                        RunOnStaThread(() => SetClipboardTextWithRetry(backup));
+                    }
+                    catch
+                    {
+                        // Best-effort clipboard restore
+                    }
+                }
+            }
+        });
+    }
+
+    private static void SetClipboardTextWithRetry(string text)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                System.Windows.Forms.Clipboard.SetText(text);
+                return;
+            }
+            catch (ExternalException) when (attempt < 4)
+            {
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private static void RunOnStaThread(Action action)
+    {
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+        {
+            action();
+            return;
+        }
+
+        Exception? captured = null;
+        var t = new Thread(() =>
+        {
+            try { action(); }
+            catch (Exception ex) { captured = ex; }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
+        t.Join(3000);
+        if (captured is not null)
+        {
+            throw new InvalidOperationException($"剪贴板操作失败: {captured.Message}", captured);
+        }
+    }
+
+    private static void SendScanKeyStroke(ushort vk, bool shift)
+    {
+        ushort scan = VkToScanCode(vk);
+        ushort shiftScan = VkToScanCode(0x10);
+        var list = new List<INPUT>(4);
+
+        if (shift)
+        {
+            InputGuard.TrackKeyDown(0x10, false);
+            list.Add(new INPUT
+            {
+                type = INPUT_KEYBOARD,
+                u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = shiftScan, dwFlags = KEYEVENTF_SCANCODE } }
+            });
+        }
+
+        InputGuard.TrackKeyDown(vk, false);
+        list.Add(new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = scan, dwFlags = KEYEVENTF_SCANCODE } }
+        });
+        list.Add(new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = scan, dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP } }
+        });
+
+        if (shift)
+        {
+            list.Add(new INPUT
+            {
+                type = INPUT_KEYBOARD,
+                u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = shiftScan, dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP } }
+            });
+        }
+
+        SendInput((uint)list.Count, [.. list], Marshal.SizeOf<INPUT>());
+        InputGuard.TrackKeyUp(vk);
+        if (shift) InputGuard.TrackKeyUp(0x10);
+    }
+
+    internal static bool TryMapAsciiToKeyStroke(char ch, out ushort vk, out bool shift)
+    {
+        shift = false;
+        if (ch is >= 'a' and <= 'z') { vk = (ushort)char.ToUpperInvariant(ch); return true; }
+        if (ch is >= 'A' and <= 'Z') { vk = (ushort)ch; shift = true; return true; }
+        if (ch is >= '0' and <= '9') { vk = (ushort)ch; return true; }
+
+        switch (ch)
+        {
+            case ' ': vk = 0x20; return true;
+            case '\n': vk = 0x0D; return true;
+            case '\t': vk = 0x09; return true;
+            case '-': vk = 0xBD; return true;
+            case '_': vk = 0xBD; shift = true; return true;
+            case '=': vk = 0xBB; return true;
+            case '+': vk = 0xBB; shift = true; return true;
+            case '[': vk = 0xDB; return true;
+            case '{': vk = 0xDB; shift = true; return true;
+            case ']': vk = 0xDD; return true;
+            case '}': vk = 0xDD; shift = true; return true;
+            case '\\': vk = 0xDC; return true;
+            case '|': vk = 0xDC; shift = true; return true;
+            case ';': vk = 0xBA; return true;
+            case ':': vk = 0xBA; shift = true; return true;
+            case '\'': vk = 0xDE; return true;
+            case '"': vk = 0xDE; shift = true; return true;
+            case ',': vk = 0xBC; return true;
+            case '<': vk = 0xBC; shift = true; return true;
+            case '.': vk = 0xBE; return true;
+            case '>': vk = 0xBE; shift = true; return true;
+            case '/': vk = 0xBF; return true;
+            case '?': vk = 0xBF; shift = true; return true;
+            case '`': vk = 0xC0; return true;
+            case '~': vk = 0xC0; shift = true; return true;
+            case '!': vk = (ushort)'1'; shift = true; return true;
+            case '@': vk = (ushort)'2'; shift = true; return true;
+            case '#': vk = (ushort)'3'; shift = true; return true;
+            case '$': vk = (ushort)'4'; shift = true; return true;
+            case '%': vk = (ushort)'5'; shift = true; return true;
+            case '^': vk = (ushort)'6'; shift = true; return true;
+            case '&': vk = (ushort)'7'; shift = true; return true;
+            case '*': vk = (ushort)'8'; shift = true; return true;
+            case '(': vk = (ushort)'9'; shift = true; return true;
+            case ')': vk = (ushort)'0'; shift = true; return true;
+            default:
+                vk = 0;
+                return false;
+        }
+    }
+
+    public static void PressHotkey(IReadOnlyList<string> keys, bool useScancode = false)
     {
         if (keys.Count == 0) throw new ArgumentException("keys 不能为空");
 
@@ -352,49 +595,56 @@ public static class NativeInput
         {
             try
             {
-                var downs = mapped.Select(k => new INPUT
-                {
-                    type = INPUT_KEYBOARD,
-                    u = new InputUnion
-                    {
-                        ki = new KEYBDINPUT
-                        {
-                            wVk = k.vk,
-                            dwFlags = k.extended ? KEYEVENTF_EXTENDEDKEY : 0,
-                        }
-                    }
-                }).ToArray();
-
-                var ups = mapped.AsEnumerable().Reverse().Select(k => new INPUT
-                {
-                    type = INPUT_KEYBOARD,
-                    u = new InputUnion
-                    {
-                        ki = new KEYBDINPUT
-                        {
-                            wVk = k.vk,
-                            dwFlags = KEYEVENTF_KEYUP | (k.extended ? KEYEVENTF_EXTENDEDKEY : 0),
-                        }
-                    }
-                }).ToArray();
-
-                foreach (var k in mapped)
-                {
-                    InputGuard.TrackKeyDown(k.vk, k.extended);
-                }
-                SendInput((uint)downs.Length, downs, Marshal.SizeOf<INPUT>());
-                Thread.Sleep(25);
-                SendInput((uint)ups.Length, ups, Marshal.SizeOf<INPUT>());
-                foreach (var k in mapped)
-                {
-                    InputGuard.TrackKeyUp(k.vk);
-                }
+                PressHotkeyCore(mapped, useScancode);
             }
             finally
             {
                 InputGuard.ReleaseAllHeldInputs();
             }
         });
+    }
+
+    private static void PressHotkeyCore(IReadOnlyList<(ushort vk, bool extended)> mapped, bool useScancode)
+    {
+        var downs = mapped.Select(k => new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion
+            {
+                ki = new KEYBDINPUT
+                {
+                    wVk = useScancode ? (ushort)0 : k.vk,
+                    wScan = VkToScanCode(k.vk),
+                    dwFlags = (useScancode ? KEYEVENTF_SCANCODE : 0) | (k.extended ? KEYEVENTF_EXTENDEDKEY : 0),
+                }
+            }
+        }).ToArray();
+
+        var ups = mapped.AsEnumerable().Reverse().Select(k => new INPUT
+        {
+            type = INPUT_KEYBOARD,
+            u = new InputUnion
+            {
+                ki = new KEYBDINPUT
+                {
+                    wVk = useScancode ? (ushort)0 : k.vk,
+                    wScan = VkToScanCode(k.vk),
+                    dwFlags = (useScancode ? KEYEVENTF_SCANCODE : 0) | KEYEVENTF_KEYUP | (k.extended ? KEYEVENTF_EXTENDEDKEY : 0),
+                }
+            }
+        }).ToArray();
+
+        foreach (var k in mapped)
+        {
+            InputGuard.TrackKeyDown(k.vk, k.extended);
+        }
+        SendInput((uint)downs.Length, downs, Marshal.SizeOf<INPUT>());
+        Thread.Sleep(25);
+        SendInput((uint)ups.Length, ups, Marshal.SizeOf<INPUT>());
+        foreach (var k in mapped)
+        {
+            InputGuard.TrackKeyUp(k.vk);
+        }
     }
 
     private static void SendVirtualKey(ushort vk, bool extended)
