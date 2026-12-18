@@ -10,6 +10,7 @@ namespace DesktopUseMcp;
 
 public static class WindowTools
 {
+    private const int SW_SHOW = 5;
     private const int SW_RESTORE = 9;
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -48,6 +49,12 @@ public static class WindowTools
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -217,23 +224,47 @@ public static class WindowTools
             Thread.Sleep(80);
         }
 
+        IntPtr fgHwnd = GetForegroundWindow();
+        uint fgThread = fgHwnd != IntPtr.Zero ? GetWindowThreadProcessId(fgHwnd, out _) : 0;
         uint targetThread = GetWindowThreadProcessId(ptr, out _);
         uint currentThread = GetCurrentThreadId();
-        bool attached = false;
+        bool attachedFg = false;
+        bool attachedTarget = false;
         try
         {
-            if (targetThread != 0 && targetThread != currentThread)
+            if (fgThread != 0 && fgThread != currentThread)
             {
-                attached = AttachThreadInput(currentThread, targetThread, true);
+                attachedFg = AttachThreadInput(currentThread, fgThread, true);
             }
-            bool ok = SetForegroundWindow(ptr);
+            if (targetThread != 0 && targetThread != currentThread && targetThread != fgThread)
+            {
+                attachedTarget = AttachThreadInput(currentThread, targetThread, true);
+            }
+
+            BringWindowToTop(ptr);
+            ShowWindow(ptr, SW_SHOW);
+            SetForegroundWindow(ptr);
+
+            if (GetForegroundWindow() != ptr)
+            {
+                SwitchToThisWindow(ptr, true);
+                Thread.Sleep(50);
+                BringWindowToTop(ptr);
+                SetForegroundWindow(ptr);
+            }
+
+            bool ok = GetForegroundWindow() == ptr;
             return new { focused = ok, hwnd = target.Hwnd, title = target.Title, processName = target.ProcessName };
         }
         finally
         {
-            if (attached)
+            if (attachedTarget)
             {
                 AttachThreadInput(currentThread, targetThread, false);
+            }
+            if (attachedFg)
+            {
+                AttachThreadInput(currentThread, fgThread, false);
             }
         }
     }
