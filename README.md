@@ -1,5 +1,7 @@
 # desktop-use-mcp
 
+> **状态说明（不再维护）**：本项目已停止功能迭代与日常维护（仓库保持开放、不归档）。全部 Text-First Windows 桌面感知与键鼠执行能力（L2–L4）已整体合并并演进至新一代原生 `.NET 11` 一体化引擎 **ComputerMcp**（集成 L1 CLI/文件/搜索/派单 + L2–L4 桌面控制 + 统一认证多路径网关）。
+
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 原生、零第三方依赖的 **Windows 桌面 Computer Use MCP Server**（基于 `.NET 8` + `PerMonitorV2` DPI 感知 + Win32 `SendInput` + Windows `UIAutomation` + 本地 WinRT OCR），通过标准 MCP Stdio（JSON-RPC 2.0）协议为 AI 客户端提供 **Text-First 三层桌面感知与执行能力**。
